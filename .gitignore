@@ -1,0 +1,12 @@
+# Runtime state and local user configs (templates live in configs/)
+/config.toml
+/domains.txt
+/domains-user.txt
+state.json
+state.json.tmp
+*.log
+
+# Compiled binaries and editor backups
+*.exe
+*.exe~
+/tw-hls-proxy

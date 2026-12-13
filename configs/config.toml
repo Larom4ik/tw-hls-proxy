@@ -1,0 +1,36 @@
+# Конфигурация tw-hls-proxy
+# Изменения применяются после перезапуска прокси.
+
+[proxy]
+# Локальный адрес и порт (строго localhost)
+listen_addr = "127.0.0.1:1085"
+
+# Режим подключения Control Plane:
+#   "auto"   — AutoPool (автоматический подбор зарубежных узлов)
+#   "custom" — свой внешний прокси (socks5://, http://, https://)
+mode = "auto"
+
+# Адрес узла для режима "custom" (для "auto" оставьте пустым)
+# Примеры:
+#   upstream = "socks5://user:pass@relay.example.com:1080"
+#   upstream = "http://user:pass@proxy.example.com:8080"
+#   upstream = "https://proxy.example.com:443"
+upstream = ""
+
+# Действие для доменов вне белого списка:
+#   "reject" — строгий белый список: отклонять запросы (HTTP 403)
+#   "direct" — пропускать напрямую
+non_whitelist_mode = "reject"
+
+# Добавлять "; DIRECT" в PAC-скрипт для отказоустойчивости при остановке прокси
+pac_fail_open = true
+
+[timeouts]
+# Таймаут подключения (секунды)
+dial_seconds = 10
+
+# Таймаут неактивного соединения (секунды, 0 = без ограничения)
+idle_seconds = 180
+
+# Таймаут диагностических проверок (секунды)
+diag_seconds = 5
