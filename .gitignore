@@ -4,6 +4,8 @@
 /domains-user.txt
 state.json
 state.json.tmp
+pool_cache.json
+pool_cache.json.tmp
 *.log
 
 # Compiled binaries and editor backups

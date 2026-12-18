@@ -245,15 +245,18 @@ func (a *App) actionEnable() {
 		fmt.Fprintln(a.out)
 
 		pool := proxy.NewAutoPoolDialer(cfg.DialTimeout())
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		err := pool.Refresh(ctx, func(msg string) {
+		pool.SetCachePath(filepath.Join(a.baseDir, config.PoolCacheFileName))
+		ctx, cancel := context.WithTimeout(context.Background(), 28*time.Second)
+		err := pool.WarmStart(ctx, func(msg string) {
 			fmt.Fprintf(a.out, "  • %s\n", msg)
 		})
 		cancel()
 		if err != nil {
+			pool.Stop()
 			a.setNotice(true, err.Error())
 			return
 		}
+		pool.StartWatchdog()
 		dialer = pool
 	case "custom":
 		if strings.TrimSpace(cfg.Upstream) == "" {
@@ -349,6 +352,10 @@ func (a *App) actionConfigureMode(forImmediateStart bool) bool {
 	curMode := a.cfg.Mode
 	curUp := config.MaskUpstreamURL(a.cfg.Upstream)
 	wasRunning := a.server != nil && a.server.Running()
+	var activePool *proxy.AutoPoolDialer
+	if a.server != nil && wasRunning {
+		activePool = a.server.AutoPool()
+	}
 	a.mu.Unlock()
 
 	curLabel := "AutoPool"
@@ -360,13 +367,28 @@ func (a *App) actionConfigureMode(forImmediateStart bool) bool {
 		fmt.Fprintf(a.out, " (%s)", curUp)
 	}
 	fmt.Fprintln(a.out)
+	if activePool != nil {
+		pst := activePool.Status()
+		cacheTag := ""
+		if pst.LoadedFromCache {
+			cacheTag = ", из кэша"
+		}
+		fmt.Fprintf(a.out, "  %sАктивный узел: %s (%d мс, резерв: %d%s)%s\n",
+			ansiDim, pst.ActiveNode, pst.ActiveRTT.Milliseconds(), pst.Healthy, cacheTag, ansiReset)
+	}
 	fmt.Fprintln(a.out)
 
-	fmt.Fprintf(a.out, "    %s[1]%s AutoPool      %s— автоматический подбор и ротация зарубежных узлов%s\n", ansiGreen+ansiBold, ansiReset, ansiDim, ansiReset)
+	fmt.Fprintf(a.out, "    %s[1]%s AutoPool      %s— автоподбор EU-узлов, кэш и фоновый контроль%s\n", ansiGreen+ansiBold, ansiReset, ansiDim, ansiReset)
 	fmt.Fprintf(a.out, "    %s[2]%s Свой прокси   %s— подключение своего SOCKS5 / HTTP / HTTPS сервера%s\n", ansiCyan+ansiBold, ansiReset, ansiDim, ansiReset)
+	maxChoice := 2
+	if activePool != nil {
+		fmt.Fprintf(a.out, "    %s[3]%s Сменить узел AutoPool   %s— выбрать из проверенного пула без перезапуска%s\n", ansiCyan+ansiBold, ansiReset, ansiDim, ansiReset)
+		fmt.Fprintf(a.out, "    %s[4]%s Обновить пул узлов      %s— заново найти и замерить быстрые EU-узлы%s\n", ansiYellow+ansiBold, ansiReset, ansiDim, ansiReset)
+		maxChoice = 4
+	}
 	fmt.Fprintf(a.out, "    %s[0]%s Назад\n\n", ansiDim+ansiBold, ansiReset)
 
-	fmt.Fprint(a.out, ansiBold+"Выберите режим [0-2]: "+ansiReset)
+	fmt.Fprintf(a.out, ansiBold+"Выберите пункт [0-%d]: "+ansiReset, maxChoice)
 	choice, err := a.readLine()
 	if err != nil {
 		return false
@@ -375,6 +397,18 @@ func (a *App) actionConfigureMode(forImmediateStart bool) bool {
 	switch strings.TrimSpace(choice) {
 	case "0", "":
 		return false
+	case "3":
+		if activePool == nil {
+			return false
+		}
+		a.actionSelectPoolNode(activePool)
+		return true
+	case "4":
+		if activePool == nil {
+			return false
+		}
+		a.actionRefreshPool(activePool)
+		return true
 	case "1":
 		a.mu.Lock()
 		newCfg := a.cfg
@@ -459,6 +493,78 @@ func (a *App) actionConfigureMode(forImmediateStart bool) bool {
 	default:
 		return false
 	}
+}
+
+func (a *App) actionSelectPoolNode(pool *proxy.AutoPoolDialer) {
+	a.clearScreen()
+	sep := ansiCyan + strings.Repeat("=", 76) + ansiReset
+	fmt.Fprintln(a.out, sep)
+	fmt.Fprintln(a.out, ansiBold+"  Выбор узла AutoPool"+ansiReset)
+	fmt.Fprintln(a.out, sep)
+	fmt.Fprintln(a.out)
+
+	nodes := pool.Nodes()
+	if len(nodes) == 0 {
+		fmt.Fprintln(a.out, ansiYellow+"  В пуле пока нет проверенных узлов. Используйте обновление пула."+ansiReset)
+		a.waitEnter()
+		return
+	}
+
+	for i, n := range nodes {
+		mark := "  "
+		color := ansiWhite
+		if i == 0 {
+			mark = "► "
+			color = ansiGreen + ansiBold
+		}
+		fmt.Fprintf(a.out, "  %s%s[%d]%s %-38s %s%d мс%s\n", mark, color, i+1, ansiReset, n.Label, ansiDim, n.RTT.Milliseconds(), ansiReset)
+	}
+
+	fmt.Fprintln(a.out)
+	fmt.Fprintf(a.out, "  %s[R]%s Следующий узел  |  %s[1-%d]%s Закрепить  |  %s[0]%s Назад: ",
+		ansiCyan+ansiBold, ansiReset, ansiGreen+ansiBold, len(nodes), ansiReset, ansiDim+ansiBold, ansiReset)
+	ch, err := a.readLine()
+	if err != nil {
+		return
+	}
+	ch = strings.ToLower(strings.TrimSpace(ch))
+	if ch == "0" || ch == "" {
+		return
+	}
+	if ch == "r" || ch == "к" {
+		if node, ok := pool.RotateNext(); ok {
+			a.setNotice(false, fmt.Sprintf("Активный узел переключён на %s (%d мс).", node.Label, node.RTT.Milliseconds()))
+		} else {
+			a.setNotice(true, "В пуле недостаточно узлов для переключения.")
+		}
+		return
+	}
+	if idx, err := strconv.Atoi(ch); err == nil && idx >= 1 && idx <= len(nodes) {
+		if node, ok := pool.SelectNode(idx - 1); ok {
+			a.setNotice(false, fmt.Sprintf("Закреплён узел %s (%d мс).", node.Label, node.RTT.Milliseconds()))
+		}
+	}
+}
+
+func (a *App) actionRefreshPool(pool *proxy.AutoPoolDialer) {
+	a.clearScreen()
+	sep := ansiCyan + strings.Repeat("=", 76) + ansiReset
+	fmt.Fprintln(a.out, sep)
+	fmt.Fprintln(a.out, ansiBold+"  Обновление и замер пула узлов AutoPool"+ansiReset)
+	fmt.Fprintln(a.out, sep)
+	fmt.Fprintln(a.out)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 28*time.Second)
+	err := pool.Refresh(ctx, func(msg string) {
+		fmt.Fprintf(a.out, "  • %s\n", msg)
+	})
+	cancel()
+
+	if err != nil {
+		a.setNotice(true, err.Error())
+		return
+	}
+	a.setNotice(false, fmt.Sprintf("Пул обновлён: %s.", pool.Describe()))
 }
 
 func (a *App) testAndSaveUpstream(mode, raw string, forImmediateStart, wasRunning bool) bool {

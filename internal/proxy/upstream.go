@@ -135,6 +135,7 @@ func (d *UpstreamDialer) dialHTTPConnect(ctx context.Context, targetAddr string,
 	if err != nil {
 		return nil, fmt.Errorf("не удалось подключиться к upstream %s: %w", d.parsed.Host, err)
 	}
+	setTCPNoDelay(rawConn)
 
 	conn := rawConn
 	if useTLS {
@@ -207,6 +208,19 @@ type bufferedConn struct {
 
 func (c *bufferedConn) Read(p []byte) (int, error) {
 	return c.reader.Read(p)
+}
+
+func (c *bufferedConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return c.Conn.Close()
+}
+
+func setTCPNoDelay(c net.Conn) {
+	if tc, ok := c.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+	}
 }
 
 // UpstreamTestResult summarizes a live connectivity check against an upstream node.

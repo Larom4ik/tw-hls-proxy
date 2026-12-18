@@ -13,7 +13,7 @@ import (
 	"tw-hls-proxy/internal/tui"
 )
 
-const appVersion = "1.0.0"
+const appVersion = "1.1.0"
 
 func main() {
 	sysproxy.ConfigureConsole()

@@ -25,6 +25,7 @@ const (
 	DomainsFileName     = "domains.txt"
 	UserDomainsFileName = "domains-user.txt"
 	StateFileName       = "state.json"
+	PoolCacheFileName   = "pool_cache.json"
 )
 
 const DefaultDomainsContent = `# Универсальный список доменов Control Plane Twitch (выдача токенов и HLS-манифестов).

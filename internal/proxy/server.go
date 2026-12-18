@@ -179,6 +179,14 @@ func (s *Server) BackendDescription() string {
 	return s.dialer.Describe()
 }
 
+// AutoPool returns the underlying AutoPoolDialer when running in AutoPool mode, or nil otherwise.
+func (s *Server) AutoPool() *AutoPoolDialer {
+	if ap, ok := s.dialer.(*AutoPoolDialer); ok {
+		return ap
+	}
+	return nil
+}
+
 // Start binds the localhost port and starts serving PAC and proxy requests.
 func (s *Server) Start() error {
 	s.mu.Lock()
@@ -227,7 +235,13 @@ func (s *Server) Stop(ctx context.Context) error {
 		if err != nil {
 			_ = srv.Close()
 		}
+		if stopper, ok := s.dialer.(interface{ Stop() }); ok {
+			stopper.Stop()
+		}
 		return err
+	}
+	if stopper, ok := s.dialer.(interface{ Stop() }); ok {
+		stopper.Stop()
 	}
 	return nil
 }
@@ -350,6 +364,8 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		_ = targetConn.Close()
 		return
 	}
+	setTCPNoDelay(clientConn)
+	setTCPNoDelay(targetConn)
 
 	if _, err := io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		_ = clientConn.Close()
@@ -382,9 +398,9 @@ func (s *Server) tunnelBidirectional(clientConn net.Conn, clientReader io.Reader
 		defer wg.Done()
 		var dst io.Writer = targetConn
 		if countTraffic {
-			dst = &countingWriter{w: targetConn, counter: &s.stats.bytesSent, conn: targetConn, idle: idleTimeout}
+			dst = &countingWriter{w: targetConn, counter: &s.stats.bytesSent, connA: clientConn, connB: targetConn, idle: idleTimeout}
 		} else if idleTimeout > 0 {
-			dst = &deadlineWriter{w: targetConn, conn: targetConn, idle: idleTimeout}
+			dst = &deadlineWriter{w: targetConn, connA: clientConn, connB: targetConn, idle: idleTimeout}
 		}
 		_, _ = io.Copy(dst, clientReader)
 		closeWrite(targetConn)
@@ -395,9 +411,9 @@ func (s *Server) tunnelBidirectional(clientConn net.Conn, clientReader io.Reader
 		defer wg.Done()
 		var dst io.Writer = clientConn
 		if countTraffic {
-			dst = &countingWriter{w: clientConn, counter: &s.stats.bytesReceived, conn: clientConn, idle: idleTimeout}
+			dst = &countingWriter{w: clientConn, counter: &s.stats.bytesReceived, connA: clientConn, connB: targetConn, idle: idleTimeout}
 		} else if idleTimeout > 0 {
-			dst = &deadlineWriter{w: clientConn, conn: clientConn, idle: idleTimeout}
+			dst = &deadlineWriter{w: clientConn, connA: clientConn, connB: targetConn, idle: idleTimeout}
 		}
 		_, _ = io.Copy(dst, targetConn)
 		closeWrite(clientConn)
@@ -466,13 +482,16 @@ func (s *Server) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
 type countingWriter struct {
 	w       io.Writer
 	counter *atomic.Int64
-	conn    net.Conn
+	connA   net.Conn
+	connB   net.Conn
 	idle    time.Duration
 }
 
 func (cw *countingWriter) Write(p []byte) (int, error) {
 	if cw.idle > 0 {
-		_ = cw.conn.SetDeadline(time.Now().Add(cw.idle))
+		dl := time.Now().Add(cw.idle)
+		_ = cw.connA.SetDeadline(dl)
+		_ = cw.connB.SetDeadline(dl)
 	}
 	n, err := cw.w.Write(p)
 	if n > 0 {
@@ -482,14 +501,17 @@ func (cw *countingWriter) Write(p []byte) (int, error) {
 }
 
 type deadlineWriter struct {
-	w    io.Writer
-	conn net.Conn
-	idle time.Duration
+	w     io.Writer
+	connA net.Conn
+	connB net.Conn
+	idle  time.Duration
 }
 
 func (dw *deadlineWriter) Write(p []byte) (int, error) {
 	if dw.idle > 0 {
-		_ = dw.conn.SetDeadline(time.Now().Add(dw.idle))
+		dl := time.Now().Add(dw.idle)
+		_ = dw.connA.SetDeadline(dl)
+		_ = dw.connB.SetDeadline(dl)
 	}
 	return dw.w.Write(p)
 }

@@ -33,8 +33,8 @@
 
 ## Features
 
-- **1-click start out of the box (`AutoPool`)**: Press **`[1]`** and `tw-hls-proxy` automatically fetches, verifies clean TLS handshakes against `usher.ttvnw.net:443`, confirms non-restricted exit countries, and maintains a ranked pool of live nodes with automatic failover.
-- **Custom Proxy support (`SOCKS5` / `HTTP` / `HTTPS`)**: Prefer your own relay server? Switch to custom mode in **`[3]`** and connect any `SOCKS5`, `HTTP`, or `HTTPS` proxy with optional authentication.
+- **1-click start out of the box (`AutoPool`)**: Press **`[1]`** and `tw-hls-proxy` automatically pulls country-filtered European proxy lists, runs parallel verification (authentic `usher.ttvnw.net` HTTP response + clean `gql.twitch.tv` TLS + non-restricted exit country), persists healthy nodes to `pool_cache.json` for fast restarts (~2.4s), runs a background health watchdog, and switches nodes cleanly via a 2-strike circuit breaker.
+- **Custom Proxy support (`SOCKS5` / `HTTP` / `HTTPS`)**: Prefer your own relay server? Switch in **`[3]`** and connect any `SOCKS5`, `HTTP`, or `HTTPS` proxy — or rotate/pick any verified `AutoPool` node live without restarting your browser.
 - **Single standalone `.exe` (~7.5 MB)**: Compiled in Go with zero runtime dependencies, no kernel drivers, and **no administrator privileges** required.
 - **Control Plane only — Video stays `DIRECT`**: Dynamic `proxy.pac` routes only whitelisted Control Plane hosts (`usher.ttvnw.net`, `gql.twitch.tv`), leaving all video CDN chunks (`video-edge-*.abs.hls.ttvnw.net`) and every other website `DIRECT`.
 - **Zero MITM, zero disk cache**: Pure `HTTP CONNECT` TCP tunneling with no TLS decryption, no root certificates, no cookie interception, and `0 bytes` of video cached on disk.
@@ -46,7 +46,7 @@
 
 ## Connection Modes
 
-Switch anytime via **`[3] Режим подключения`**:
+Switch anytime via **`[3] Connection Mode`**:
 
 | Mode | Description |
 | :--- | :--- |
@@ -58,8 +58,8 @@ Switch anytime via **`[3] Режим подключения`**:
 ## Quick Start
 
 1. Launch `tw-hls-proxy.exe` (no administrator rights required).
-2. Press **`[1]`** — in default `AutoPool` mode, `tw-hls-proxy` discovers and verifies live non-restricted nodes (~3–6 seconds), starts `127.0.0.1:1085`, and applies Windows PAC immediately without restarting your browser.
-3. Open a Twitch stream and check **`[5] Статистика трафика (КБ)`** — you will see only kilobytes of Control Plane traffic passing through the proxy while real `1080p60` video streams directly from Twitch CDN.
+2. Press **`[1]`** — in default `AutoPool` mode, `tw-hls-proxy` checks cached nodes (~2.4s) or discovers and verifies live non-restricted nodes, starts `127.0.0.1:1085`, and applies Windows PAC immediately without restarting your browser.
+3. Open a Twitch stream and check **`[5] Traffic Statistics (KB)`** — you will see only kilobytes of Control Plane traffic passing through the proxy while real `1080p60` video streams directly from Twitch CDN.
 4. Press **`[2]`** or **`[0]`** (or close `[X]`) to cleanly stop and restore Windows settings.
 
 <details>
@@ -106,7 +106,7 @@ flowchart LR
 
 ## Configuration
 
-All files live next to `tw-hls-proxy.exe` (open via **`[7] Папка конфигов`**):
+All files live next to `tw-hls-proxy.exe` (open via **`[7] Config Folder`**):
 
 | File | Purpose |
 | :--- | :--- |
@@ -114,6 +114,7 @@ All files live next to `tw-hls-proxy.exe` (open via **`[7] Папка конфи
 | `domains.txt` | Universal Twitch Control Plane domains (`usher.ttvnw.net`, `*.usher.ttvnw.net`, `usher.twitch.tv`, `gql.twitch.tv`) |
 | `domains-user.txt` | Optional custom domain additions (never overwritten by updates) |
 | `state.json` | Temporary backup of original Windows `AutoConfigURL` while active (deleted on stop) |
+| `pool_cache.json` | Local cache of verified `AutoPool` nodes (6-hour TTL) for fast restarts |
 
 <details>
 <summary>Sample <code>config.toml</code></summary>
