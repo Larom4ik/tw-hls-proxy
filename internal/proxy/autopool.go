@@ -21,7 +21,7 @@ import (
 
 const (
 	poolCacheTTL        = 6 * time.Hour
-	watchdogInterval    = 45 * time.Second
+	watchdogInterval    = 60 * time.Second
 	maxConsecutiveFails = 2
 )
 
@@ -32,13 +32,27 @@ type TunnelDialer interface {
 }
 
 // PoolNode represents a single verified non-restricted proxy in AutoPool.
+// Raw URLs are persisted only in pool_configs/pool_cache.json and never printed in UI.
 type PoolNode struct {
-	URL       string        `json:"url"`
-	Country   string        `json:"country"`
-	Label     string        `json:"label"`
-	RTT       time.Duration `json:"rtt_ns"`
-	CheckedAt time.Time     `json:"checked_at"`
-	FailCount int           `json:"-"`
+	URL           string        `json:"url"`
+	Country       string        `json:"country"`
+	Protocol      string        `json:"protocol"`
+	Label         string        `json:"label"`
+	RTT           time.Duration `json:"rtt_ns"`
+	SuccessCount  int           `json:"success_count"`
+	TotalFails    int           `json:"total_fails"`
+	CheckedAt     time.Time     `json:"checked_at"`
+	LastSuccessAt time.Time     `json:"last_success_at"`
+	FailCount     int           `json:"-"`
+}
+
+// StabilityPercent returns the node's observed success percentage (defaults to 100 on fresh check).
+func (n PoolNode) StabilityPercent() int {
+	total := n.SuccessCount + n.TotalFails
+	if total == 0 {
+		return 100
+	}
+	return int((float64(n.SuccessCount) / float64(total)) * 100.0)
 }
 
 // PoolStatus summarizes the active AutoPool state for the UI header and diagnostics.
@@ -70,6 +84,7 @@ type AutoPoolDialer struct {
 	refreshing      bool
 	loadedFromCache bool
 	lastError       string
+	onPrimaryChange func()
 
 	watchOnce sync.Once
 	stopOnce  sync.Once
@@ -77,7 +92,21 @@ type AutoPoolDialer struct {
 	watchStop context.CancelFunc
 }
 
-// NewAutoPoolDialer creates a new self-healing AutoPool dialer.
+func (p *AutoPoolDialer) SetOnPrimaryChange(fn func()) {
+	p.mu.Lock()
+	p.onPrimaryChange = fn
+	p.mu.Unlock()
+}
+
+func (p *AutoPoolDialer) notifyPrimaryChange() {
+	p.mu.RLock()
+	fn := p.onPrimaryChange
+	p.mu.RUnlock()
+	if fn != nil {
+		fn()
+	}
+}
+
 func NewAutoPoolDialer(timeout time.Duration) *AutoPoolDialer {
 	if timeout <= 0 {
 		timeout = 6 * time.Second
@@ -90,7 +119,6 @@ func NewAutoPoolDialer(timeout time.Duration) *AutoPoolDialer {
 	}
 }
 
-// SetCachePath enables persistent caching of verified nodes to pool_cache.json.
 func (p *AutoPoolDialer) SetCachePath(path string) {
 	p.mu.Lock()
 	p.cachePath = path
@@ -133,13 +161,18 @@ func (p *AutoPoolDialer) checkPrimaryHealth() {
 		refreshing := p.refreshing
 		p.mu.RUnlock()
 		if !refreshing {
-			ctx, cancel := context.WithTimeout(p.watchCtx, 18*time.Second)
+			ctx, cancel := context.WithTimeout(p.watchCtx, 20*time.Second)
 			_ = p.Refresh(ctx, nil)
 			cancel()
 		}
 		return
 	}
 	primary := p.nodes[0]
+	var backup *PoolNode
+	if len(p.nodes) > 1 {
+		b := p.nodes[1]
+		backup = &b
+	}
 	nodeCount := len(p.nodes)
 	refreshing := p.refreshing
 	p.mu.RUnlock()
@@ -162,12 +195,58 @@ func (p *AutoPoolDialer) checkPrimaryHealth() {
 		p.recordFailure(primary.URL)
 	}
 
+	// Opportunistically benchmark a backup node and auto-promote it if it is
+	// clearly faster & more stable (with hysteresis to avoid IP flapping).
+	if backup != nil && p.watchCtx.Err() == nil {
+		bCtx, bCancel := context.WithTimeout(p.watchCtx, 3*time.Second)
+		bd, bErr := NewUpstreamDialer(backup.URL, 3*time.Second)
+		var bRTT time.Duration
+		if bErr == nil {
+			bRTT, bErr = probeUsherHTTP(bCtx, bd)
+		}
+		bCancel()
+		if p.watchCtx.Err() == nil {
+			if bErr == nil {
+				p.recordSuccess(backup.URL, bRTT)
+				p.maybePromoteFasterBackup(backup.URL)
+			} else {
+				p.recordFailure(backup.URL)
+			}
+		}
+	}
+
 	if nodeCount <= 3 && !refreshing {
 		go func() {
-			ctx, cancel := context.WithTimeout(p.watchCtx, 18*time.Second)
+			ctx, cancel := context.WithTimeout(p.watchCtx, 20*time.Second)
 			defer cancel()
 			_ = p.Refresh(ctx, nil)
 		}()
+	}
+}
+
+// maybePromoteFasterBackup swaps backupURL into slot 0 only when its dynamic score
+// beats the current primary by >25% AND >=80ms (hysteresis prevents flapping).
+func (p *AutoPoolDialer) maybePromoteFasterBackup(backupURL string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.nodes) < 2 {
+		return
+	}
+	primaryScore := DynamicScore(p.nodes[0])
+	for i := 1; i < len(p.nodes); i++ {
+		if p.nodes[i].URL != backupURL {
+			continue
+		}
+		backupScore := DynamicScore(p.nodes[i])
+		diff := primaryScore - backupScore
+		if diff >= 80*time.Millisecond && backupScore < (primaryScore*3)/4 {
+			p.nodes[0], p.nodes[i] = p.nodes[i], p.nodes[0]
+			fn := p.onPrimaryChange
+			if fn != nil {
+				go fn()
+			}
+		}
+		return
 	}
 }
 
@@ -323,21 +402,44 @@ func (p *AutoPoolDialer) Refresh(ctx context.Context, onProgress func(msg string
 	p.lastError = ""
 	p.mu.Unlock()
 
+	p.notifyPrimaryChange()
 	p.saveCache()
 	return nil
 }
 
+var tier2Countries = map[string]bool{
+	"US": true, "CA": true,
+}
+
+// DynamicScore ranks nodes (lower is better) by EMA RTT, region tier (EU -> US/CA -> other), and reliability.
+func DynamicScore(n PoolNode) time.Duration {
+	score := n.RTT
+	if score <= 0 {
+		score = 1500 * time.Millisecond
+	}
+	switch {
+	case preferredEUCountries[n.Country]:
+		// Best tier: low latency + full 1080p60/1440p/4K support.
+	case tier2Countries[n.Country]:
+		score += 45 * time.Millisecond
+	default:
+		// Strong penalty so non-Tier-1 regions are only used when no EU/US/CA node is alive.
+		score += 350 * time.Millisecond
+	}
+	if n.FailCount > 0 {
+		score += time.Duration(n.FailCount) * 350 * time.Millisecond
+	}
+	total := n.SuccessCount + n.TotalFails
+	if total >= 3 && n.TotalFails > 0 {
+		failRatio := float64(n.TotalFails) / float64(total)
+		score += time.Duration(failRatio * float64(500*time.Millisecond))
+	}
+	return score
+}
+
 func sortPoolNodes(nodes []PoolNode) {
 	sort.Slice(nodes, func(i, j int) bool {
-		scoreI := nodes[i].RTT
-		if !preferredEUCountries[nodes[i].Country] {
-			scoreI += 120 * time.Millisecond
-		}
-		scoreJ := nodes[j].RTT
-		if !preferredEUCountries[nodes[j].Country] {
-			scoreJ += 120 * time.Millisecond
-		}
-		return scoreI < scoreJ
+		return DynamicScore(nodes[i]) < DynamicScore(nodes[j])
 	})
 }
 
@@ -407,25 +509,35 @@ func (p *AutoPoolDialer) DialContext(ctx context.Context, network, addr string) 
 
 func (p *AutoPoolDialer) promoteNode(goodURL string) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	changed := false
 	for i, n := range p.nodes {
 		if n.URL == goodURL && i > 0 {
 			p.nodes[0], p.nodes[i] = p.nodes[i], p.nodes[0]
-			return
+			changed = true
+			break
 		}
+	}
+	p.mu.Unlock()
+	if changed {
+		p.notifyPrimaryChange()
 	}
 }
 
 func (p *AutoPoolDialer) recordSuccess(nodeURL string, sampleRTT time.Duration) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	now := time.Now()
 	for i := range p.nodes {
 		if p.nodes[i].URL == nodeURL {
 			p.nodes[i].FailCount = 0
-			p.nodes[i].CheckedAt = time.Now()
+			p.nodes[i].SuccessCount++
+			p.nodes[i].CheckedAt = now
+			p.nodes[i].LastSuccessAt = now
 			if sampleRTT > 0 && p.nodes[i].RTT > 0 {
 				// Exponential moving average so RTT stays realistic without jittering wildly.
 				p.nodes[i].RTT = (p.nodes[i].RTT*3 + sampleRTT) / 4
+			} else if sampleRTT > 0 {
+				p.nodes[i].RTT = sampleRTT
 			}
 			return
 		}
@@ -450,6 +562,7 @@ func (p *AutoPoolDialer) recordFailure(badURL string) {
 	}
 
 	p.nodes[idx].FailCount++
+	p.nodes[idx].TotalFails++
 	evicted := false
 	if p.nodes[idx].FailCount >= maxConsecutiveFails {
 		p.nodes = append(p.nodes[:idx], p.nodes[idx+1:]...)
@@ -474,7 +587,6 @@ func (p *AutoPoolDialer) recordFailure(badURL string) {
 	}
 }
 
-// Nodes returns a read-only snapshot of the currently ranked healthy nodes.
 func (p *AutoPoolDialer) Nodes() []PoolNode {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -486,36 +598,47 @@ func (p *AutoPoolDialer) Nodes() []PoolNode {
 // SelectNode pins the node at index as the sticky primary node immediately.
 func (p *AutoPoolDialer) SelectNode(index int) (PoolNode, bool) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if index < 0 || index >= len(p.nodes) {
+		p.mu.Unlock()
 		return PoolNode{}, false
 	}
+	changed := false
 	if index > 0 {
 		node := p.nodes[index]
 		p.nodes = append(p.nodes[:index], p.nodes[index+1:]...)
 		p.nodes = append([]PoolNode{node}, p.nodes...)
+		changed = true
 	}
 	p.nodes[0].FailCount = 0
-	return p.nodes[0], true
+	selected := p.nodes[0]
+	p.mu.Unlock()
+	if changed {
+		p.notifyPrimaryChange()
+	}
+	return selected, true
 }
 
 // RotateNext rotates the current sticky primary to the back and activates the next healthy node.
 func (p *AutoPoolDialer) RotateNext() (PoolNode, bool) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if len(p.nodes) < 2 {
 		if len(p.nodes) == 1 {
-			return p.nodes[0], false
+			n := p.nodes[0]
+			p.mu.Unlock()
+			return n, false
 		}
+		p.mu.Unlock()
 		return PoolNode{}, false
 	}
 	first := p.nodes[0]
 	p.nodes = append(p.nodes[1:], first)
 	p.nodes[0].FailCount = 0
-	return p.nodes[0], true
+	selected := p.nodes[0]
+	p.mu.Unlock()
+	p.notifyPrimaryChange()
+	return selected, true
 }
 
-// Status returns a thread-safe summary of AutoPool.
 func (p *AutoPoolDialer) Status() PoolStatus {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -533,7 +656,6 @@ func (p *AutoPoolDialer) Status() PoolStatus {
 	return st
 }
 
-// Describe returns a concise display label for logs/UI.
 func (p *AutoPoolDialer) Describe() string {
 	st := p.Status()
 	if st.Healthy > 0 {
@@ -569,6 +691,20 @@ func (p *AutoPoolDialer) loadCache() []PoolNode {
 		if !n.CheckedAt.IsZero() && now.Sub(n.CheckedAt) > poolCacheTTL {
 			continue
 		}
+		// Sanitize legacy cached labels that previously contained IP:port.
+		proto := n.Protocol
+		if proto == "" {
+			switch {
+			case strings.HasPrefix(n.URL, "socks5://"):
+				proto = "SOCKS5"
+			case strings.HasPrefix(n.URL, "https://"):
+				proto = "HTTPS"
+			default:
+				proto = "HTTP"
+			}
+			n.Protocol = proto
+		}
+		n.Label = fmt.Sprintf("%s · %s", n.Country, proto)
 		fresh = append(fresh, n)
 	}
 	return fresh
@@ -749,7 +885,7 @@ func verifyProxyCandidates(parentCtx context.Context, candidates []string, targe
 		wg       sync.WaitGroup
 	)
 
-	workers := 96
+	workers := 48
 	if len(candidates) < workers {
 		workers = len(candidates)
 	}
@@ -770,24 +906,24 @@ func verifyProxyCandidates(parentCtx context.Context, candidates []string, targe
 					continue
 				}
 
-				hostLabel := rawURL
-				for _, pfx := range []string{"http://", "https://", "socks5://"} {
-					hostLabel = strings.TrimPrefix(hostLabel, pfx)
-				}
 				protoTag := "HTTP"
 				if strings.HasPrefix(rawURL, "socks5://") {
 					protoTag = "SOCKS5"
 				} else if strings.HasPrefix(rawURL, "https://") {
 					protoTag = "HTTPS"
 				}
-				label := fmt.Sprintf("[%s/%s] %s", country, protoTag, hostLabel)
+				// Privacy-safe label: never expose proxy IP addresses or ports in UI.
+				label := fmt.Sprintf("%s · %s", country, protoTag)
 				mu.Lock()
 				verified = append(verified, PoolNode{
-					URL:       rawURL,
-					Country:   country,
-					Label:     label,
-					RTT:       rtt,
-					CheckedAt: time.Now(),
+					URL:           rawURL,
+					Country:       country,
+					Protocol:      protoTag,
+					Label:         label,
+					RTT:           rtt,
+					SuccessCount:  1,
+					CheckedAt:     time.Now(),
+					LastSuccessAt: time.Now(),
 				})
 				done := len(verified) >= targetCount
 				mu.Unlock()

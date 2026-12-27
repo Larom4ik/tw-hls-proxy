@@ -23,17 +23,14 @@ type Manager struct {
 	statePath string
 }
 
-// NewManager creates a system proxy manager storing backup state at statePath (e.g., state.json).
 func NewManager(statePath string) *Manager {
 	return &Manager{statePath: statePath}
 }
 
-// StatePath returns the path to state.json.
 func (m *Manager) StatePath() string {
 	return m.statePath
 }
 
-// LoadState reads the saved backup state if present.
 func (m *Manager) LoadState() (*BackupState, error) {
 	data, err := os.ReadFile(m.statePath)
 	if err != nil {

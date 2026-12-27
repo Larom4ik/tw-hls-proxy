@@ -13,6 +13,7 @@ func TestParseAndSaveConfigRoundTrip(t *testing.T) {
 	orig := Config{
 		ListenAddr:       "127.0.0.1:1085",
 		Mode:             "custom",
+		Profile:          ProfileTurbo,
 		Upstream:         "socks5://user:secret@relay.example.com:1080",
 		NonWhitelistMode: "reject",
 		PACFailOpen:      false,
@@ -217,5 +218,68 @@ func TestBuildUpstreamURL(t *testing.T) {
 	}
 	if u2 != "http://127.0.0.1:8080" {
 		t.Fatalf("got %q, want http://127.0.0.1:8080", u2)
+	}
+}
+
+func TestMigrateLegacyFiles(t *testing.T) {
+	base := t.TempDir()
+	oldCfg := filepath.Join(base, ConfigFileName)
+	oldCache := filepath.Join(base, PoolCacheFileName)
+	if err := os.WriteFile(oldCfg, []byte("[proxy]\nmode = \"auto\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(oldCache, []byte(`{"nodes":[]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := MigrateLegacyFiles(base); err != nil {
+		t.Fatalf("MigrateLegacyFiles failed: %v", err)
+	}
+
+	if _, err := os.Stat(oldCfg); !os.IsNotExist(err) {
+		t.Fatalf("expected legacy config.toml to be moved out of root")
+	}
+	if _, err := os.Stat(filepath.Join(ConfigDir(base), ConfigFileName)); err != nil {
+		t.Fatalf("expected config.toml inside pool_configs/: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(ConfigDir(base), PoolCacheFileName)); err != nil {
+		t.Fatalf("expected pool_cache.json inside pool_configs/: %v", err)
+	}
+}
+
+func TestProfileDomainsAndConfigRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, ConfigFileName)
+
+	cfg := DefaultConfig()
+	if cfg.Profile != ProfileTurbo {
+		t.Fatalf("expected default profile %q, got %q", ProfileTurbo, cfg.Profile)
+	}
+	cfg.Profile = ProfileFull
+	if err := SaveConfig(cfgPath, cfg); err != nil {
+		t.Fatalf("SaveConfig failed: %v", err)
+	}
+	loaded, err := LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadConfig failed: %v", err)
+	}
+	if loaded.Profile != ProfileFull {
+		t.Fatalf("expected loaded profile %q, got %q", ProfileFull, loaded.Profile)
+	}
+
+	mTurbo, err := LoadDomainsForProfile(dir, ProfileTurbo)
+	if err != nil {
+		t.Fatalf("LoadDomainsForProfile(1080p) failed: %v", err)
+	}
+	if !mTurbo.Match("usher.ttvnw.net") || mTurbo.Match("gql.twitch.tv") {
+		t.Fatalf("1080p Turbo must match usher and NOT gql; patterns=%v", mTurbo.Patterns())
+	}
+
+	mFull, err := LoadDomainsForProfile(dir, ProfileFull)
+	if err != nil {
+		t.Fatalf("LoadDomainsForProfile(full) failed: %v", err)
+	}
+	if !mFull.Match("usher.ttvnw.net") || !mFull.Match("gql.twitch.tv") {
+		t.Fatalf("2K/4K Full must match both usher and gql; patterns=%v", mFull.Patterns())
 	}
 }

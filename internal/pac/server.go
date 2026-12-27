@@ -79,14 +79,12 @@ type Server struct {
 	fetches atomic.Int64
 }
 
-// NewServer creates a PAC server initialized with the given routing parameters.
 func NewServer(proxyAddr string, patterns []string, failOpen bool) *Server {
 	s := &Server{}
 	s.Update(proxyAddr, patterns, failOpen)
 	return s
 }
 
-// Update regenerates the served PAC script safely at runtime.
 func (s *Server) Update(proxyAddr string, patterns []string, failOpen bool) {
 	script := GenerateScript(proxyAddr, patterns, failOpen)
 	s.mu.Lock()
@@ -94,19 +92,16 @@ func (s *Server) Update(proxyAddr string, patterns []string, failOpen bool) {
 	s.mu.Unlock()
 }
 
-// Script returns the currently served PAC script string.
 func (s *Server) Script() string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return string(s.script)
 }
 
-// Fetches returns how many times clients/browsers have requested proxy.pac.
 func (s *Server) Fetches() int64 {
 	return s.fetches.Load()
 }
 
-// ServeHTTP responds with the PAC script and strict no-cache headers.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)

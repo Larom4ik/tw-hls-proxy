@@ -27,7 +27,6 @@ type UpstreamDialer struct {
 	timeout time.Duration
 }
 
-// NewUpstreamDialer validates rawURL and returns an UpstreamDialer.
 func NewUpstreamDialer(rawURL string, timeout time.Duration) (*UpstreamDialer, error) {
 	rawURL = strings.TrimSpace(rawURL)
 	if rawURL == "" {
@@ -51,22 +50,19 @@ func NewUpstreamDialer(rawURL string, timeout time.Duration) (*UpstreamDialer, e
 	}, nil
 }
 
-// Scheme returns the normalized upstream protocol scheme.
 func (d *UpstreamDialer) Scheme() string {
 	return d.scheme
 }
 
-// Host returns the upstream host:port.
 func (d *UpstreamDialer) Host() string {
 	return d.parsed.Host
 }
 
-// Describe returns a masked description of this upstream node.
+// Describe returns a privacy-safe label without exposing upstream host or credentials.
 func (d *UpstreamDialer) Describe() string {
-	return config.MaskUpstreamURL(d.rawURL)
+	return fmt.Sprintf("Свой прокси (%s, скрыт)", strings.ToUpper(d.scheme))
 }
 
-// DialContext opens a TCP tunnel through the configured upstream proxy to addr (host:port).
 func (d *UpstreamDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	if network != "tcp" && network != "tcp4" && network != "tcp6" {
 		return nil, fmt.Errorf("неподдерживаемая сеть: %s", network)

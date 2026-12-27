@@ -17,13 +17,11 @@ import (
 	"tw-hls-proxy/internal/pac"
 )
 
-// DomainStat holds request counts for a single Control Plane domain.
 type DomainStat struct {
 	Domain string
 	Hits   int64
 }
 
-// StatsSnapshot is a point-in-time read-only copy of session statistics.
 type StatsSnapshot struct {
 	StartedAt       time.Time
 	RoutedRequests  int64
@@ -39,12 +37,10 @@ type StatsSnapshot struct {
 	DomainHits      []DomainStat
 }
 
-// TotalBytes returns combined TX + RX bytes tunneled through upstream.
 func (s StatsSnapshot) TotalBytes() int64 {
 	return s.BytesSent + s.BytesReceived
 }
 
-// Stats collects lock-free atomic counters for traffic transparency.
 type Stats struct {
 	startedAt       time.Time
 	routedRequests  atomic.Int64
@@ -119,13 +115,22 @@ func (s *Stats) snapshot(pacFetches int64) StatsSnapshot {
 	}
 }
 
+var copyBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 16*1024)
+		return &buf
+	},
+}
+
 // Server is a localhost-only, whitelist-only HTTP/HTTPS (CONNECT) proxy and PAC server.
 type Server struct {
 	cfg       config.Config
-	matcher   *config.DomainMatcher
-	dialer    TunnelDialer
 	pacServer *pac.Server
 	stats     *Stats
+
+	stateMu sync.RWMutex
+	matcher *config.DomainMatcher
+	dialer  TunnelDialer
 
 	mu       sync.Mutex
 	listener net.Listener
@@ -133,7 +138,7 @@ type Server struct {
 	running  bool
 }
 
-// NewServer creates a new proxy + PAC server instance using a static upstream URL (worker/custom mode).
+// NewServer creates a proxy + PAC server backed by a static upstream proxy URL.
 func NewServer(cfg config.Config, matcher *config.DomainMatcher) (*Server, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -148,7 +153,7 @@ func NewServer(cfg config.Config, matcher *config.DomainMatcher) (*Server, error
 	return NewServerWithDialer(cfg, matcher, up)
 }
 
-// NewServerWithDialer creates a proxy + PAC server backed by any TunnelDialer (AutoPool, wss:// Worker, or custom upstream).
+// NewServerWithDialer creates a proxy + PAC server backed by any TunnelDialer (AutoPool, PreWarm, or custom proxy).
 func NewServerWithDialer(cfg config.Config, matcher *config.DomainMatcher, dialer TunnelDialer) (*Server, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -171,23 +176,64 @@ func NewServerWithDialer(cfg config.Config, matcher *config.DomainMatcher, diale
 	return s, nil
 }
 
-// BackendDescription returns a short live status string for the active upstream/pool.
 func (s *Server) BackendDescription() string {
-	if s.dialer == nil {
+	s.stateMu.RLock()
+	d := s.dialer
+	s.stateMu.RUnlock()
+	if d == nil {
 		return ""
 	}
-	return s.dialer.Describe()
+	return d.Describe()
 }
 
 // AutoPool returns the underlying AutoPoolDialer when running in AutoPool mode, or nil otherwise.
 func (s *Server) AutoPool() *AutoPoolDialer {
-	if ap, ok := s.dialer.(*AutoPoolDialer); ok {
+	s.stateMu.RLock()
+	d := s.dialer
+	s.stateMu.RUnlock()
+	if pw, ok := d.(*PreWarmDialer); ok {
+		d = pw.Base()
+	}
+	if ap, ok := d.(*AutoPoolDialer); ok {
 		return ap
 	}
 	return nil
 }
 
-// Start binds the localhost port and starts serving PAC and proxy requests.
+// UpdateDomains hot-swaps the active Control Plane whitelist and regenerates /proxy.pac without restart.
+func (s *Server) UpdateDomains(matcher *config.DomainMatcher) {
+	if matcher == nil || len(matcher.Patterns()) == 0 {
+		return
+	}
+	s.stateMu.Lock()
+	s.matcher = matcher
+	s.stateMu.Unlock()
+	s.pacServer.Update(s.cfg.ListenAddr, matcher.Patterns(), s.cfg.PACFailOpen)
+}
+
+// UpdateDialer hot-swaps the active upstream dialer safely without restarting the local listener.
+func (s *Server) UpdateDialer(dialer TunnelDialer) {
+	if dialer == nil {
+		return
+	}
+	s.stateMu.Lock()
+	old := s.dialer
+	s.dialer = dialer
+	s.stateMu.Unlock()
+	if old != nil && old != dialer {
+		if stopper, ok := old.(interface{ Stop() }); ok {
+			stopper.Stop()
+		}
+	}
+}
+
+func (s *Server) Patterns() []string {
+	s.stateMu.RLock()
+	m := s.matcher
+	s.stateMu.RUnlock()
+	return m.Patterns()
+}
+
 func (s *Server) Start() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -217,7 +263,6 @@ func (s *Server) Start() error {
 	return nil
 }
 
-// Stop shuts down the server gracefully.
 func (s *Server) Stop(ctx context.Context) error {
 	s.mu.Lock()
 	if !s.running {
@@ -235,18 +280,23 @@ func (s *Server) Stop(ctx context.Context) error {
 		if err != nil {
 			_ = srv.Close()
 		}
-		if stopper, ok := s.dialer.(interface{ Stop() }); ok {
+		s.stateMu.RLock()
+		d := s.dialer
+		s.stateMu.RUnlock()
+		if stopper, ok := d.(interface{ Stop() }); ok {
 			stopper.Stop()
 		}
 		return err
 	}
-	if stopper, ok := s.dialer.(interface{ Stop() }); ok {
+	s.stateMu.RLock()
+	d := s.dialer
+	s.stateMu.RUnlock()
+	if stopper, ok := d.(interface{ Stop() }); ok {
 		stopper.Stop()
 	}
 	return nil
 }
 
-// Addr returns the actual bound address (useful when listening on :0 in tests).
 func (s *Server) Addr() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -256,37 +306,31 @@ func (s *Server) Addr() string {
 	return s.cfg.ListenAddr
 }
 
-// Running reports whether the server is currently accepting connections.
 func (s *Server) Running() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.running
 }
 
-// PACScript returns the active PAC JavaScript content.
 func (s *Server) PACScript() string {
 	return s.pacServer.Script()
 }
 
-// Stats returns a thread-safe snapshot of session metrics.
 func (s *Server) Stats() StatsSnapshot {
 	return s.stats.snapshot(s.pacServer.Fetches())
 }
 
-// ServeHTTP dispatches local PAC endpoints, HTTPS CONNECT tunnels, and plain HTTP proxy requests.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !isLoopbackRemote(r.RemoteAddr) {
 		http.Error(w, "Forbidden: localhost only", http.StatusForbidden)
 		return
 	}
 
-	// Pure HTTPS CONNECT tunneling (no MITM, no TLS decryption).
 	if r.Method == http.MethodConnect {
 		s.handleConnect(w, r)
 		return
 	}
 
-	// Origin-form request directly to our local server (PAC script or health check).
 	if !r.URL.IsAbs() {
 		switch r.URL.Path {
 		case "/proxy.pac", "/wpad.dat":
@@ -304,7 +348,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Absolute-URI plain HTTP proxy request.
 	s.handleHTTPProxy(w, r)
 }
 
@@ -322,13 +365,17 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	}
 
 	host := config.NormalizeHost(target)
-	whitelisted := s.matcher.Match(host)
+	s.stateMu.RLock()
+	matcher := s.matcher
+	dialer := s.dialer
+	s.stateMu.RUnlock()
+	whitelisted := matcher.Match(host)
 
 	var dialFn func(ctx context.Context, network, addr string) (net.Conn, error)
 	if whitelisted {
 		s.stats.routedRequests.Add(1)
 		s.stats.recordDomain(host)
-		dialFn = s.dialer.DialContext
+		dialFn = dialer.DialContext
 	} else {
 		if s.cfg.NonWhitelistMode == "direct" {
 			s.stats.directRequests.Add(1)
@@ -396,26 +443,30 @@ func (s *Server) tunnelBidirectional(clientConn net.Conn, clientReader io.Reader
 	// Client -> Upstream/Target
 	go func() {
 		defer wg.Done()
+		bufPtr := copyBufPool.Get().(*[]byte)
+		defer copyBufPool.Put(bufPtr)
 		var dst io.Writer = targetConn
 		if countTraffic {
 			dst = &countingWriter{w: targetConn, counter: &s.stats.bytesSent, connA: clientConn, connB: targetConn, idle: idleTimeout}
 		} else if idleTimeout > 0 {
 			dst = &deadlineWriter{w: targetConn, connA: clientConn, connB: targetConn, idle: idleTimeout}
 		}
-		_, _ = io.Copy(dst, clientReader)
+		_, _ = io.CopyBuffer(dst, clientReader, *bufPtr)
 		closeWrite(targetConn)
 	}()
 
 	// Upstream/Target -> Client
 	go func() {
 		defer wg.Done()
+		bufPtr := copyBufPool.Get().(*[]byte)
+		defer copyBufPool.Put(bufPtr)
 		var dst io.Writer = clientConn
 		if countTraffic {
 			dst = &countingWriter{w: clientConn, counter: &s.stats.bytesReceived, connA: clientConn, connB: targetConn, idle: idleTimeout}
 		} else if idleTimeout > 0 {
 			dst = &deadlineWriter{w: clientConn, connA: clientConn, connB: targetConn, idle: idleTimeout}
 		}
-		_, _ = io.Copy(dst, targetConn)
+		_, _ = io.CopyBuffer(dst, targetConn, *bufPtr)
 		closeWrite(clientConn)
 	}()
 
@@ -427,13 +478,17 @@ func (s *Server) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
 	if host == "" {
 		host = config.NormalizeHost(r.Host)
 	}
-	whitelisted := s.matcher.Match(host)
+	s.stateMu.RLock()
+	matcher := s.matcher
+	dialer := s.dialer
+	s.stateMu.RUnlock()
+	whitelisted := matcher.Match(host)
 
 	var dialFn func(ctx context.Context, network, addr string) (net.Conn, error)
 	if whitelisted {
 		s.stats.routedRequests.Add(1)
 		s.stats.recordDomain(host)
-		dialFn = s.dialer.DialContext
+		dialFn = dialer.DialContext
 	} else {
 		if s.cfg.NonWhitelistMode == "direct" {
 			s.stats.directRequests.Add(1)
@@ -480,18 +535,23 @@ func (s *Server) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
 }
 
 type countingWriter struct {
-	w       io.Writer
-	counter *atomic.Int64
-	connA   net.Conn
-	connB   net.Conn
-	idle    time.Duration
+	w          io.Writer
+	counter    *atomic.Int64
+	connA      net.Conn
+	connB      net.Conn
+	idle       time.Duration
+	lastUpdate time.Time
 }
 
 func (cw *countingWriter) Write(p []byte) (int, error) {
 	if cw.idle > 0 {
-		dl := time.Now().Add(cw.idle)
-		_ = cw.connA.SetDeadline(dl)
-		_ = cw.connB.SetDeadline(dl)
+		now := time.Now()
+		if now.Sub(cw.lastUpdate) >= time.Second {
+			dl := now.Add(cw.idle)
+			_ = cw.connA.SetDeadline(dl)
+			_ = cw.connB.SetDeadline(dl)
+			cw.lastUpdate = now
+		}
 	}
 	n, err := cw.w.Write(p)
 	if n > 0 {
@@ -501,17 +561,22 @@ func (cw *countingWriter) Write(p []byte) (int, error) {
 }
 
 type deadlineWriter struct {
-	w     io.Writer
-	connA net.Conn
-	connB net.Conn
-	idle  time.Duration
+	w          io.Writer
+	connA      net.Conn
+	connB      net.Conn
+	idle       time.Duration
+	lastUpdate time.Time
 }
 
 func (dw *deadlineWriter) Write(p []byte) (int, error) {
 	if dw.idle > 0 {
-		dl := time.Now().Add(dw.idle)
-		_ = dw.connA.SetDeadline(dl)
-		_ = dw.connB.SetDeadline(dl)
+		now := time.Now()
+		if now.Sub(dw.lastUpdate) >= time.Second {
+			dl := now.Add(dw.idle)
+			_ = dw.connA.SetDeadline(dl)
+			_ = dw.connB.SetDeadline(dl)
+			dw.lastUpdate = now
+		}
 	}
 	return dw.w.Write(p)
 }

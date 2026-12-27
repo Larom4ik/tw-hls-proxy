@@ -5,15 +5,14 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"tw-hls-proxy/internal/config"
+	"tw-hls-proxy/internal/daemon"
 	"tw-hls-proxy/internal/diagnostics"
 	"tw-hls-proxy/internal/proxy"
 	"tw-hls-proxy/internal/sysproxy"
@@ -30,68 +29,54 @@ const (
 	ansiWhite  = "\x1b[97m"
 )
 
-// App coordinates configuration, transport backend (AutoPool / Worker / Custom),
-// local PAC + proxy server, Windows registry fail-safe, and interactive console UI.
+// App is the interactive single-screen console controller connected to the background Tray Daemon.
+// Closing the console window leaves the Tray Daemon running cleanly in the Windows notification area.
 type App struct {
-	version string
-	baseDir string
-	cfgPath string
-	sysMgr  *sysproxy.Manager
-	in      *bufio.Reader
-	out     io.Writer
+	version   string
+	baseDir   string
+	configDir string
+	cfgPath   string
+	exePath   string
+	client    *daemon.Client
+	in        *bufio.Reader
+	out       io.Writer
 
-	mu            sync.Mutex
-	cfg           config.Config
-	matcher       *config.DomainMatcher
-	activeDialer  proxy.TunnelDialer
-	server        *proxy.Server
-	pacApplied    bool
 	lastNotice    string
 	lastNoticeErr bool
 }
 
-// NewApp initializes the application, ensures config files exist, and recovers any leftover crash state.
-func NewApp(version, baseDir string) (*App, error) {
-	if err := config.EnsureFiles(baseDir); err != nil {
+// NewApp initializes the console UI and ensures pool_configs/ files are ready.
+func NewApp(version, baseDir, exePath string) (*App, error) {
+	_ = config.MigrateLegacyFiles(baseDir)
+	configDir := config.ConfigDir(baseDir)
+	if err := config.EnsureFiles(configDir); err != nil {
 		return nil, err
 	}
-	cfgPath := filepath.Join(baseDir, config.ConfigFileName)
-	cfg, err := config.LoadConfig(cfgPath)
-	if err != nil {
+	cfgPath := filepath.Join(configDir, config.ConfigFileName)
+	if _, err := config.LoadConfig(cfgPath); err != nil {
 		return nil, fmt.Errorf("ошибка чтения %s: %w", cfgPath, err)
 	}
-	matcher, err := config.LoadDomains(baseDir)
-	if err != nil {
-		return nil, err
-	}
 
-	app := &App{
-		version: version,
-		baseDir: baseDir,
-		cfgPath: cfgPath,
-		sysMgr:  sysproxy.NewManager(filepath.Join(baseDir, config.StateFileName)),
-		in:      bufio.NewReader(os.Stdin),
-		out:     os.Stdout,
-		cfg:     cfg,
-		matcher: matcher,
-	}
-
-	if st, stErr := app.sysMgr.LoadState(); stErr == nil && st != nil && st.Active {
-		_ = app.sysMgr.Disable()
-		app.lastNotice = "После прошлого сбоя системный PAC Windows автоматически восстановлен."
-	}
-
-	return app, nil
+	return &App{
+		version:   version,
+		baseDir:   baseDir,
+		configDir: configDir,
+		cfgPath:   cfgPath,
+		exePath:   exePath,
+		client:    daemon.NewClient(configDir),
+		in:        bufio.NewReader(os.Stdin),
+		out:       os.Stdout,
+	}, nil
 }
 
-// Run enters the interactive single-screen console menu loop.
+// Run enters the interactive single-screen menu loop.
 func (a *App) Run() {
 	for {
-		a.renderMainMenu()
-		fmt.Fprint(a.out, ansiBold+"Выберите пункт [0-8]: "+ansiReset)
+		st, daemonAlive := a.fetchState()
+		a.renderMainMenu(st, daemonAlive)
+		fmt.Fprint(a.out, ansiBold+"Выберите пункт [0-9]: "+ansiReset)
 		choice, err := a.readLine()
 		if err != nil {
-			a.Shutdown()
 			return
 		}
 		choice = strings.TrimSpace(choice)
@@ -100,823 +85,686 @@ func (a *App) Run() {
 		case "1":
 			a.actionEnable()
 		case "2":
-			a.actionDisable()
+			a.actionPause()
 		case "3":
-			a.actionConfigureMode(false)
+			a.actionSelectProfile(st, daemonAlive)
 		case "4":
-			a.actionDiagnostics()
+			a.actionManageNodes(st, daemonAlive)
 		case "5":
-			a.actionStats()
+			a.actionDiagnostics(st, daemonAlive)
 		case "6":
-			a.actionSettings()
+			a.actionStatsAndLogs(st, daemonAlive)
 		case "7":
-			a.actionOpenConfigDir()
+			a.actionSettings(st, daemonAlive)
 		case "8":
-			a.actionEmergencyReset()
+			a.actionEmergencyReset(daemonAlive)
+		case "9":
+			a.actionMinimizeToTray(daemonAlive)
+			return
 		case "0", "q", "Q", "exit":
-			a.Shutdown()
-			fmt.Fprintln(a.out, ansiGreen+"tw-hls-proxy остановлен. Настройки прокси Windows восстановлены."+ansiReset)
+			a.actionFullExit(daemonAlive)
 			return
 		default:
-			a.setNotice(true, "Неизвестный пункт. Введите цифру от 0 до 8.")
+			a.setNotice(true, "Неизвестный пункт. Введите цифру от 0 до 9.")
 		}
 	}
 }
 
-// Shutdown safely stops the local proxy and restores Windows PAC registry settings.
-func (a *App) Shutdown() {
-	a.mu.Lock()
-	srv := a.server
-	a.server = nil
-	a.activeDialer = nil
-	wasPAC := a.pacApplied
-	a.pacApplied = false
-	a.mu.Unlock()
-
-	if wasPAC {
-		_ = a.sysMgr.Disable()
-	} else if st, err := a.sysMgr.LoadState(); err == nil && st != nil && st.Active {
-		_ = a.sysMgr.Disable()
+func (a *App) fetchState() (*daemon.StatusResponse, bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	if st, err := a.client.Status(ctx); err == nil && st != nil {
+		return st, true
 	}
-
-	if srv != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_ = srv.Stop(ctx)
+	// Daemon is not running yet: synthesize status from pool_configs/config.toml.
+	cfg, err := config.LoadConfig(a.cfgPath)
+	if err != nil {
+		cfg = config.DefaultConfig()
 	}
+	matcher, _ := config.LoadDomainsForProfile(a.configDir, cfg.Profile)
+	st := &daemon.StatusResponse{
+		Version:      a.version,
+		Running:      false,
+		Paused:       true,
+		Mode:         cfg.Mode,
+		Profile:      cfg.Profile,
+		ProfileLabel: config.ProfileLabel(cfg.Profile),
+		ListenAddr:   cfg.ListenAddr,
+		Patterns:     matcher.Patterns(),
+		LogPath:      filepath.Join(a.configDir, config.LogFileName),
+		ConfigDir:    a.configDir,
+	}
+	if cfg.Mode == "custom" && cfg.Upstream != "" {
+		st.UpstreamMasked = config.MaskUpstreamURL(cfg.Upstream)
+		st.BackendDesc = "Свой прокси (выкл)"
+	} else {
+		st.BackendDesc = "AutoPool (бесплатно)"
+	}
+	return st, false
 }
 
-func (a *App) renderMainMenu() {
-	a.clearScreen()
+func (a *App) clearScreen() {
+	sysproxy.ClearConsole()
+	fmt.Fprint(a.out, "\x1b[H\x1b[2J\x1b[3J")
+}
 
-	a.mu.Lock()
-	running := a.server != nil && a.server.Running()
-	listenAddr := a.cfg.ListenAddr
-	mode := a.cfg.Mode
-	upMasked := config.MaskUpstreamURL(a.cfg.Upstream)
-	backendDesc := ""
-	if a.server != nil && running {
-		backendDesc = a.server.BackendDescription()
-	}
-	domainCount := 0
-	if a.matcher != nil {
-		domainCount = len(a.matcher.Patterns())
-	}
-	notice := a.lastNotice
-	noticeErr := a.lastNoticeErr
+func (a *App) setNotice(isErr bool, format string, args ...any) {
+	a.lastNoticeErr = isErr
+	a.lastNotice = fmt.Sprintf(format, args...)
+}
+
+func (a *App) consumeNotice() (string, bool) {
+	msg, isErr := a.lastNotice, a.lastNoticeErr
 	a.lastNotice = ""
 	a.lastNoticeErr = false
-	a.mu.Unlock()
+	return msg, isErr
+}
 
-	statusColored := ansiRed + "ВЫКЛ" + ansiReset
-	if running {
-		statusColored = ansiGreen + ansiBold + "ВКЛ" + ansiReset
+func (a *App) renderMainMenu(st *daemon.StatusResponse, daemonAlive bool) {
+	a.clearScreen()
+
+	statusBadge := ansiYellow + "ВЫКЛ" + ansiReset
+	if st.Running {
+		statusBadge = ansiGreen + ansiBold + "ВКЛ" + ansiReset
+	} else if daemonAlive {
+		statusBadge = ansiYellow + "НА ПАУЗЕ" + ansiReset
 	}
 
-	modeColored := ansiCyan + "AutoPool" + ansiReset
-	if mode == "custom" {
-		modeColored = ansiWhite + "Свой прокси" + ansiReset
+	trayBadge := ansiDim + "не запущен" + ansiReset
+	if daemonAlive {
+		trayBadge = ansiGreen + "активен у часов" + ansiReset
 	}
 
-	sep := ansiCyan + strings.Repeat("=", 76) + ansiReset
-	fmt.Fprintln(a.out, sep)
-	fmt.Fprintf(a.out, "  %stw-hls-proxy v%s%s  |  Twitch HLS Control Plane Proxy\n", ansiBold+ansiWhite, a.version, ansiReset)
-	fmt.Fprintln(a.out, sep)
-	fmt.Fprintf(a.out, "  [Статус: %s] | [Порт: %s%s%s] | [Режим: %s]\n",
-		statusColored, ansiWhite, listenAddr, ansiReset, modeColored)
-	if backendDesc != "" {
-		fmt.Fprintf(a.out, "  %sАктивный канал: %s | Control Plane: %d домен. (CDN: DIRECT)%s\n",
-			ansiDim, backendDesc, domainCount, ansiReset)
-	} else if mode == "custom" && upMasked != "" {
-		fmt.Fprintf(a.out, "  %sУзел: %s | Control Plane: %d домен. (CDN: DIRECT)%s\n",
-			ansiDim, upMasked, domainCount, ansiReset)
-	} else {
-		fmt.Fprintf(a.out, "  %sControl Plane: %d домен. (видео CDN: DIRECT)%s\n",
-			ansiDim, domainCount, ansiReset)
-	}
-	fmt.Fprintln(a.out, sep)
-
-	if notice != "" {
-		if noticeErr {
-			fmt.Fprintf(a.out, "  %s[ОШИБКА]%s %s\n", ansiRed+ansiBold, ansiReset, notice)
-		} else {
-			fmt.Fprintf(a.out, "  %s[OK]%s %s\n", ansiGreen+ansiBold, ansiReset, notice)
+	nodeBadge := ansiDim + st.BackendDesc + ansiReset
+	if st.Running {
+		if st.ActiveNode != "" && st.ActiveRTTMs > 0 {
+			nodeBadge = fmt.Sprintf("%s%s%s (%d мс, резерв: %d)", ansiGreen, st.ActiveNode, ansiReset, st.ActiveRTTMs, st.PoolHealthy)
+		} else if st.ActiveNode != "" {
+			nodeBadge = ansiGreen + st.ActiveNode + ansiReset
 		}
-		fmt.Fprintln(a.out, ansiDim+strings.Repeat("-", 76)+ansiReset)
 	}
 
-	fmt.Fprintln(a.out)
-	fmt.Fprintf(a.out, "  %s[1]%s Включить прокси\n", ansiGreen+ansiBold, ansiReset)
-	fmt.Fprintf(a.out, "  %s[2]%s Выключить прокси\n", ansiYellow+ansiBold, ansiReset)
-	fmt.Fprintf(a.out, "  %s[3]%s Режим подключения (AutoPool / Свой прокси)\n", ansiCyan+ansiBold, ansiReset)
-	fmt.Fprintf(a.out, "  %s[4]%s Диагностика сети Twitch\n", ansiCyan+ansiBold, ansiReset)
-	fmt.Fprintf(a.out, "  %s[5]%s Статистика трафика (КБ)\n", ansiCyan+ansiBold, ansiReset)
-	fmt.Fprintf(a.out, "  %s[6]%s Настройки\n", ansiWhite+ansiBold, ansiReset)
-	fmt.Fprintf(a.out, "  %s[7]%s Папка конфигов\n", ansiWhite+ansiBold, ansiReset)
-	fmt.Fprintf(a.out, "  %s[8]%s Сброс прокси Windows\n", ansiRed+ansiBold, ansiReset)
-	fmt.Fprintf(a.out, "  %s[0]%s Выход\n", ansiDim+ansiBold, ansiReset)
+	totalKB := float64(st.Stats.TotalBytes()) / 1024.0
+
+	fmt.Fprintln(a.out, ansiCyan+ansiBold+"══════════════════════════════════════════════════════════════════════"+ansiReset)
+	fmt.Fprintf(a.out, ansiWhite+ansiBold+"  tw-hls-proxy v%s"+ansiReset+"  %s— Twitch Control Plane Proxy (Zero-MITM)%s\n", a.version, ansiDim, ansiReset)
+	fmt.Fprintln(a.out, ansiCyan+ansiBold+"══════════════════════════════════════════════════════════════════════"+ansiReset)
+	fmt.Fprintf(a.out, "  Статус:   [%s]   Трей: [%s]   Порт: %s%s%s\n", statusBadge, trayBadge, ansiWhite, st.ListenAddr, ansiReset)
+	fmt.Fprintf(a.out, "  Профиль:  [%s%s%s]   Трафик: %s%.2f КБ%s (%d запросов)\n",
+		ansiCyan, st.ProfileLabel, ansiReset, ansiWhite, totalKB, ansiReset, st.Stats.RoutedRequests)
+	fmt.Fprintf(a.out, "  Узел:     [%s]\n", nodeBadge)
+	fmt.Fprintln(a.out, ansiCyan+"──────────────────────────────────────────────────────────────────────"+ansiReset)
+
+	if notice, isErr := a.consumeNotice(); notice != "" {
+		if isErr {
+			fmt.Fprintf(a.out, "  %s✖ %s%s\n", ansiRed, notice, ansiReset)
+		} else {
+			fmt.Fprintf(a.out, "  %s✔ %s%s\n", ansiGreen, notice, ansiReset)
+		}
+		fmt.Fprintln(a.out, ansiCyan+"──────────────────────────────────────────────────────────────────────"+ansiReset)
+	}
+
+	fmt.Fprintln(a.out, "  "+ansiBold+"[1]"+ansiReset+" Включить / Продолжить прокси     "+ansiDim+"(запуск в трее + PAC Windows)"+ansiReset)
+	fmt.Fprintln(a.out, "  "+ansiBold+"[2]"+ansiReset+" Поставить на паузу               "+ansiDim+"(выкл. прокси, иконка в трее)"+ansiReset)
+	fmt.Fprintln(a.out, "  "+ansiBold+"[3]"+ansiReset+" Профиль качества                 "+ansiDim+"(1080p Turbo / 2K-4K Full)"+ansiReset)
+	fmt.Fprintln(a.out, "  "+ansiBold+"[4]"+ansiReset+" Источник узла / Смена узла       "+ansiDim+"(бесплатный AutoPool / свой)"+ansiReset)
+	fmt.Fprintln(a.out, "  "+ansiBold+"[5]"+ansiReset+" Диагностика Twitch               "+ansiDim+"(живой тест 720p/1080p + сеть)"+ansiReset)
+	fmt.Fprintln(a.out, "  "+ansiBold+"[6]"+ansiReset+" Статистика трафика и логи        "+ansiDim+"(КБ по доменам + лог-файл)"+ansiReset)
+	fmt.Fprintln(a.out, "  "+ansiBold+"[7]"+ansiReset+" Настройки и папка pool_configs   "+ansiDim+"(порт, белый список, папка)"+ansiReset)
+	fmt.Fprintln(a.out, "  "+ansiBold+"[8]"+ansiReset+" Аварийный сброс прокси Windows   "+ansiDim+"(вернуть DIRECT)"+ansiReset)
+	fmt.Fprintln(a.out, "  "+ansiBold+"[9]"+ansiReset+" Свернуть в трей                  "+ansiDim+"(закрыть окно, прокси работает)"+ansiReset)
+	fmt.Fprintln(a.out, "  "+ansiBold+"[0]"+ansiReset+" Полный выход                     "+ansiDim+"(выкл. прокси и закрыть трей)"+ansiReset)
+	fmt.Fprintln(a.out, ansiCyan+"──────────────────────────────────────────────────────────────────────"+ansiReset)
+	fmt.Fprintln(a.out, ansiDim+"  Закрытие окна [X] оставит прокси работать в трее у часов · [0] — полный выход"+ansiReset)
 	fmt.Fprintln(a.out)
 }
 
 func (a *App) actionEnable() {
-	if err := a.reloadConfigs(); err != nil {
-		a.setNotice(true, err.Error())
-		return
-	}
-
-	a.mu.Lock()
-	if a.server != nil && a.server.Running() {
-		a.mu.Unlock()
-		a.setNotice(false, "tw-hls-proxy уже запущен.")
-		return
-	}
-	cfg := a.cfg
-	matcher := a.matcher
-	a.mu.Unlock()
-
-	var dialer proxy.TunnelDialer
-	switch cfg.Mode {
-	case "auto":
-		a.clearScreen()
-		sep := ansiCyan + strings.Repeat("=", 76) + ansiReset
-		fmt.Fprintln(a.out, sep)
-		fmt.Fprintln(a.out, ansiBold+"  Запуск tw-hls-proxy (AutoPool)"+ansiReset)
-		fmt.Fprintln(a.out, sep)
-		fmt.Fprintln(a.out)
-
-		pool := proxy.NewAutoPoolDialer(cfg.DialTimeout())
-		pool.SetCachePath(filepath.Join(a.baseDir, config.PoolCacheFileName))
-		ctx, cancel := context.WithTimeout(context.Background(), 28*time.Second)
-		err := pool.WarmStart(ctx, func(msg string) {
-			fmt.Fprintf(a.out, "  • %s\n", msg)
-		})
-		cancel()
-		if err != nil {
-			pool.Stop()
-			a.setNotice(true, err.Error())
-			return
-		}
-		pool.StartWatchdog()
-		dialer = pool
-	case "custom":
-		if strings.TrimSpace(cfg.Upstream) == "" {
-			if !a.actionConfigureMode(true) {
-				return
-			}
-			_ = a.reloadConfigs()
-			a.mu.Lock()
-			cfg = a.cfg
-			matcher = a.matcher
-			a.mu.Unlock()
-			if cfg.Mode == "auto" {
-				a.actionEnable()
-				return
-			}
-			if strings.TrimSpace(cfg.Upstream) == "" {
-				return
-			}
-		}
-		ud, err := proxy.NewUpstreamDialer(cfg.Upstream, cfg.DialTimeout())
-		if err != nil {
-			a.setNotice(true, err.Error())
-			return
-		}
-		dialer = ud
-	}
-
-	srv, err := proxy.NewServerWithDialer(cfg, matcher, dialer)
-	if err != nil {
-		a.setNotice(true, err.Error())
-		return
-	}
-	if err := srv.Start(); err != nil {
-		a.setNotice(true, err.Error())
-		return
-	}
-
-	pacURL := fmt.Sprintf("http://%s/proxy.pac?v=%d", srv.Addr(), time.Now().Unix())
-	if err := a.sysMgr.Enable(pacURL); err != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = srv.Stop(ctx)
-		cancel()
-		a.setNotice(true, fmt.Sprintf("Не удалось применить PAC в Windows: %v", err))
-		return
-	}
-
-	a.mu.Lock()
-	a.server = srv
-	a.activeDialer = dialer
-	a.pacApplied = true
-	a.mu.Unlock()
-
-	a.setNotice(false, fmt.Sprintf("Прокси ВКЛЮЧЕН (%s). PAC применён в Windows.", dialer.Describe()))
-}
-
-func (a *App) actionDisable() {
-	a.mu.Lock()
-	srv := a.server
-	a.server = nil
-	a.activeDialer = nil
-	a.pacApplied = false
-	a.mu.Unlock()
-
-	var errs []string
-	if err := a.sysMgr.Disable(); err != nil {
-		errs = append(errs, "реестр Windows: "+err.Error())
-	}
-	if srv != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		err := srv.Stop(ctx)
-		cancel()
-		if err != nil {
-			errs = append(errs, "остановка сервера: "+err.Error())
-		}
-	}
-
-	if len(errs) > 0 {
-		a.setNotice(true, strings.Join(errs, "; "))
-		return
-	}
-	a.setNotice(false, "Прокси ВЫКЛЮЧЕН. Настройки прокси Windows восстановлены.")
-}
-
-func (a *App) actionConfigureMode(forImmediateStart bool) bool {
 	a.clearScreen()
-	sep := ansiCyan + strings.Repeat("=", 76) + ansiReset
-	fmt.Fprintln(a.out, sep)
-	fmt.Fprintln(a.out, ansiBold+"  Режим подключения"+ansiReset)
-	fmt.Fprintln(a.out, sep)
-	fmt.Fprintln(a.out)
+	fmt.Fprintln(a.out, ansiCyan+ansiBold+"=== Включение tw-hls-proxy ==="+ansiReset)
+	fmt.Fprintln(a.out, "  → Запуск фонового Трей-демона и подбор быстрого узла Tier-1...")
 
-	a.mu.Lock()
-	curMode := a.cfg.Mode
-	curUp := config.MaskUpstreamURL(a.cfg.Upstream)
-	wasRunning := a.server != nil && a.server.Running()
-	var activePool *proxy.AutoPoolDialer
-	if a.server != nil && wasRunning {
-		activePool = a.server.AutoPool()
+	if err := a.client.EnsureRunning(a.exePath); err != nil {
+		a.setNotice(true, "Ошибка запуска фонового демона: %v", err)
+		return
 	}
-	a.mu.Unlock()
-
-	curLabel := "AutoPool"
-	if curMode == "custom" {
-		curLabel = "Свой прокси"
-	}
-	fmt.Fprintf(a.out, "  Текущий режим: %s%s%s", ansiWhite, curLabel, ansiReset)
-	if curUp != "" && curMode == "custom" {
-		fmt.Fprintf(a.out, " (%s)", curUp)
-	}
-	fmt.Fprintln(a.out)
-	if activePool != nil {
-		pst := activePool.Status()
-		cacheTag := ""
-		if pst.LoadedFromCache {
-			cacheTag = ", из кэша"
-		}
-		fmt.Fprintf(a.out, "  %sАктивный узел: %s (%d мс, резерв: %d%s)%s\n",
-			ansiDim, pst.ActiveNode, pst.ActiveRTT.Milliseconds(), pst.Healthy, cacheTag, ansiReset)
-	}
-	fmt.Fprintln(a.out)
-
-	fmt.Fprintf(a.out, "    %s[1]%s AutoPool      %s— автоподбор EU-узлов, кэш и фоновый контроль%s\n", ansiGreen+ansiBold, ansiReset, ansiDim, ansiReset)
-	fmt.Fprintf(a.out, "    %s[2]%s Свой прокси   %s— подключение своего SOCKS5 / HTTP / HTTPS сервера%s\n", ansiCyan+ansiBold, ansiReset, ansiDim, ansiReset)
-	maxChoice := 2
-	if activePool != nil {
-		fmt.Fprintf(a.out, "    %s[3]%s Сменить узел AutoPool   %s— выбрать из проверенного пула без перезапуска%s\n", ansiCyan+ansiBold, ansiReset, ansiDim, ansiReset)
-		fmt.Fprintf(a.out, "    %s[4]%s Обновить пул узлов      %s— заново найти и замерить быстрые EU-узлы%s\n", ansiYellow+ansiBold, ansiReset, ansiDim, ansiReset)
-		maxChoice = 4
-	}
-	fmt.Fprintf(a.out, "    %s[0]%s Назад\n\n", ansiDim+ansiBold, ansiReset)
-
-	fmt.Fprintf(a.out, ansiBold+"Выберите пункт [0-%d]: "+ansiReset, maxChoice)
-	choice, err := a.readLine()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	resp, err := a.client.Start(ctx)
 	if err != nil {
-		return false
+		a.setNotice(true, "Не удалось включить прокси: %v", err)
+		return
 	}
-
-	switch strings.TrimSpace(choice) {
-	case "0", "":
-		return false
-	case "3":
-		if activePool == nil {
-			return false
-		}
-		a.actionSelectPoolNode(activePool)
-		return true
-	case "4":
-		if activePool == nil {
-			return false
-		}
-		a.actionRefreshPool(activePool)
-		return true
-	case "1":
-		a.mu.Lock()
-		newCfg := a.cfg
-		newCfg.Mode = "auto"
-		a.mu.Unlock()
-		if err := config.SaveConfig(a.cfgPath, newCfg); err != nil {
-			a.setNotice(true, err.Error())
-			return false
-		}
-		_ = a.reloadConfigs()
-		if !forImmediateStart && wasRunning {
-			a.actionDisable()
-			a.actionEnable()
-		} else if !forImmediateStart {
-			a.setNotice(false, "Выбран режим AutoPool. Нажмите [1] для запуска.")
-		}
-		return true
-
-	case "2":
-		a.clearScreen()
-		fmt.Fprintln(a.out, sep)
-		fmt.Fprintln(a.out, ansiBold+"  Подключение своего прокси (SOCKS5 / HTTP / HTTPS)"+ansiReset)
-		fmt.Fprintln(a.out, sep)
-		fmt.Fprintln(a.out)
-		fmt.Fprintf(a.out, "  %sЧерез этот узел идут только манифесты (~3-15 КБ), видео CDN — DIRECT.%s\n", ansiDim, ansiReset)
-		fmt.Fprintf(a.out, "  %sРекомендуемые регионы узла для 1080p60: NL, DE, FI, SE, PL, UK, US.%s\n\n", ansiDim, ansiReset)
-		fmt.Fprintf(a.out, "    %s[1]%s SOCKS5   %s[2]%s HTTP   %s[3]%s HTTPS   %s[4]%s URL вручную   %s[0]%s Назад\n\n",
-			ansiCyan+ansiBold, ansiReset, ansiCyan+ansiBold, ansiReset, ansiCyan+ansiBold, ansiReset, ansiWhite+ansiBold, ansiReset, ansiDim+ansiBold, ansiReset)
-		fmt.Fprint(a.out, ansiBold+"Протокол [0-4]: "+ansiReset)
-		pMode, err := a.readLine()
-		if err != nil {
-			return false
-		}
-		pMode = strings.TrimSpace(pMode)
-		var raw string
-		switch pMode {
-		case "0", "":
-			return false
-		case "1", "2", "3":
-			scheme := "socks5"
-			if pMode == "2" {
-				scheme = "http"
-			} else if pMode == "3" {
-				scheme = "https"
-			}
-			fmt.Fprint(a.out, "\n  Адрес и порт (host:port): ")
-			hp, _ := a.readLine()
-			hp = strings.TrimSpace(hp)
-			if hp == "" {
-				return false
-			}
-			fmt.Fprint(a.out, "  Логин (Enter — если без авторизации): ")
-			user, _ := a.readLine()
-			var pass string
-			if strings.TrimSpace(user) != "" {
-				fmt.Fprint(a.out, "  Пароль: ")
-				pass, _ = a.readLine()
-			}
-			built, buildErr := config.BuildUpstreamURL(scheme, hp, user, pass)
-			if buildErr != nil {
-				fmt.Fprintf(a.out, "\n  %sОшибка: %v%s\n", ansiRed, buildErr, ansiReset)
-				a.waitEnter()
-				return false
-			}
-			raw = built
-		case "4":
-			fmt.Fprint(a.out, "\n  URL (socks5://... / http://... / https://...): ")
-			uStr, _ := a.readLine()
-			raw = strings.TrimSpace(uStr)
-			if raw == "" {
-				return false
-			}
-			if err := config.ValidateUpstreamURL(raw); err != nil {
-				fmt.Fprintf(a.out, "\n  %sОшибка: %v%s\n", ansiRed, err, ansiReset)
-				a.waitEnter()
-				return false
-			}
-		default:
-			return false
-		}
-		return a.testAndSaveUpstream("custom", raw, forImmediateStart, wasRunning)
-	default:
-		return false
+	if !resp.OK {
+		a.setNotice(true, "%s", resp.Error)
+		return
+	}
+	st := resp.Status
+	if st.ActiveNode != "" && st.ActiveRTTMs > 0 {
+		a.setNotice(false, "Прокси ВКЛ (%s) · %s (%d мс) · значок в трее у часов.", st.ProfileLabel, st.ActiveNode, st.ActiveRTTMs)
+	} else {
+		a.setNotice(false, "Прокси ВКЛ (%s) · значок в трее у часов.", st.ProfileLabel)
 	}
 }
 
-func (a *App) actionSelectPoolNode(pool *proxy.AutoPoolDialer) {
-	a.clearScreen()
-	sep := ansiCyan + strings.Repeat("=", 76) + ansiReset
-	fmt.Fprintln(a.out, sep)
-	fmt.Fprintln(a.out, ansiBold+"  Выбор узла AutoPool"+ansiReset)
-	fmt.Fprintln(a.out, sep)
-	fmt.Fprintln(a.out)
-
-	nodes := pool.Nodes()
-	if len(nodes) == 0 {
-		fmt.Fprintln(a.out, ansiYellow+"  В пуле пока нет проверенных узлов. Используйте обновление пула."+ansiReset)
-		a.waitEnter()
+func (a *App) actionPause() {
+	if !a.client.Alive() {
+		a.setNotice(false, "Прокси уже выключен.")
 		return
 	}
-
-	for i, n := range nodes {
-		mark := "  "
-		color := ansiWhite
-		if i == 0 {
-			mark = "► "
-			color = ansiGreen + ansiBold
-		}
-		fmt.Fprintf(a.out, "  %s%s[%d]%s %-38s %s%d мс%s\n", mark, color, i+1, ansiReset, n.Label, ansiDim, n.RTT.Milliseconds(), ansiReset)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	resp, err := a.client.Pause(ctx)
+	if err != nil {
+		a.setNotice(true, "Ошибка паузы: %v", err)
+		return
 	}
+	if !resp.OK {
+		a.setNotice(true, "%s", resp.Error)
+		return
+	}
+	a.setNotice(false, "Прокси на паузе. Настройки Windows восстановлены (иконка осталась в трее).")
+}
 
+func (a *App) actionSelectProfile(st *daemon.StatusResponse, daemonAlive bool) {
+	a.clearScreen()
+	fmt.Fprintln(a.out, ansiCyan+ansiBold+"=== Выбор профиля маршрутизации ==="+ansiReset)
+	fmt.Fprintf(a.out, "  Текущий профиль: %s%s%s\n\n", ansiGreen, st.ProfileLabel, ansiReset)
+
+	fmt.Fprintln(a.out, "  "+ansiBold+"[1] 1080p Turbo"+ansiReset+" "+ansiGreen+"(рекомендуется по умолчанию)"+ansiReset)
+	fmt.Fprintln(a.out, "      Через прокси идёт ТОЛЬКО usher.ttvnw.net (~6.8 КБ при открытии стрима).")
+	fmt.Fprintln(a.out, "      Весь интерфейс Twitch, чат и видеопоток идут 100% DIRECT — ноль лагов UI.")
 	fmt.Fprintln(a.out)
-	fmt.Fprintf(a.out, "  %s[R]%s Следующий узел  |  %s[1-%d]%s Закрепить  |  %s[0]%s Назад: ",
-		ansiCyan+ansiBold, ansiReset, ansiGreen+ansiBold, len(nodes), ansiReset, ansiDim+ansiBold, ansiReset)
+	fmt.Fprintln(a.out, "  "+ansiBold+"[2] 2K / 4K Full"+ansiReset)
+	fmt.Fprintln(a.out, "      Через прокси идут usher.ttvnw.net + gql.twitch.tv (~11 КБ при старте).")
+	fmt.Fprintln(a.out, "      Снимает гео-флаг AUTHZ_GEO для 1440p60 (2K) и 4K (нужен вход в аккаунт Twitch).")
+	fmt.Fprintln(a.out)
+	fmt.Fprintln(a.out, "  "+ansiBold+"[0]"+ansiReset+" Назад")
+	fmt.Fprint(a.out, "\nВыберите профиль [0-2]: ")
+
 	ch, err := a.readLine()
 	if err != nil {
 		return
 	}
-	ch = strings.ToLower(strings.TrimSpace(ch))
-	if ch == "0" || ch == "" {
+	var target string
+	switch strings.TrimSpace(ch) {
+	case "1":
+		target = config.ProfileTurbo
+	case "2":
+		target = config.ProfileFull
+	case "0", "":
+		return
+	default:
+		a.setNotice(true, "Некорректный выбор профиля.")
 		return
 	}
-	if ch == "r" || ch == "к" {
-		if node, ok := pool.RotateNext(); ok {
-			a.setNotice(false, fmt.Sprintf("Активный узел переключён на %s (%d мс).", node.Label, node.RTT.Milliseconds()))
-		} else {
-			a.setNotice(true, "В пуле недостаточно узлов для переключения.")
+
+	if daemonAlive {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		resp, err := a.client.SetProfile(ctx, target)
+		if err != nil {
+			a.setNotice(true, "Ошибка смены профиля: %v", err)
+			return
 		}
+		if !resp.OK {
+			a.setNotice(true, "%s", resp.Error)
+			return
+		}
+		a.setNotice(false, "Профиль переключён на %s (применено мгновенно).", config.ProfileLabel(target))
 		return
 	}
-	if idx, err := strconv.Atoi(ch); err == nil && idx >= 1 && idx <= len(nodes) {
-		if node, ok := pool.SelectNode(idx - 1); ok {
-			a.setNotice(false, fmt.Sprintf("Закреплён узел %s (%d мс).", node.Label, node.RTT.Milliseconds()))
-		}
-	}
-}
 
-func (a *App) actionRefreshPool(pool *proxy.AutoPoolDialer) {
-	a.clearScreen()
-	sep := ansiCyan + strings.Repeat("=", 76) + ansiReset
-	fmt.Fprintln(a.out, sep)
-	fmt.Fprintln(a.out, ansiBold+"  Обновление и замер пула узлов AutoPool"+ansiReset)
-	fmt.Fprintln(a.out, sep)
-	fmt.Fprintln(a.out)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 28*time.Second)
-	err := pool.Refresh(ctx, func(msg string) {
-		fmt.Fprintf(a.out, "  • %s\n", msg)
-	})
-	cancel()
-
+	cfg, err := config.LoadConfig(a.cfgPath)
 	if err != nil {
-		a.setNotice(true, err.Error())
+		a.setNotice(true, "Ошибка чтения конфига: %v", err)
 		return
 	}
-	a.setNotice(false, fmt.Sprintf("Пул обновлён: %s.", pool.Describe()))
+	cfg.Profile = target
+	if err := config.SaveConfig(a.cfgPath, cfg); err != nil {
+		a.setNotice(true, "Ошибка сохранения конфига: %v", err)
+		return
+	}
+	a.setNotice(false, "Профиль сохранён: %s.", config.ProfileLabel(target))
 }
 
-func (a *App) testAndSaveUpstream(mode, raw string, forImmediateStart, wasRunning bool) bool {
-	fmt.Fprintf(a.out, "\n  Проверка %s -> usher.ttvnw.net:443...\n", config.MaskUpstreamURL(raw))
-	ctx, cancel := context.WithTimeout(context.Background(), a.cfg.DialTimeout())
-	res := proxy.TestUpstream(ctx, raw, "usher.ttvnw.net:443", a.cfg.DialTimeout())
-	cancel()
+func (a *App) actionManageNodes(st *daemon.StatusResponse, daemonAlive bool) {
+	a.clearScreen()
+	fmt.Fprintln(a.out, ansiCyan+ansiBold+"=== Источник узла (100% бесплатно / свой прокси) ==="+ansiReset)
+	fmt.Fprintf(a.out, "  Текущий режим: %s%s%s\n\n", ansiWhite, st.BackendDesc, ansiReset)
 
-	if res.TunnelOK {
-		fmt.Fprintf(a.out, "  %s[OK]%s Туннель к usher.ttvnw.net:443 открыт (%s).\n",
-			ansiGreen+ansiBold, ansiReset, fmtMs(res.ManifestTunnelRTT))
-	} else {
-		fmt.Fprintf(a.out, "  %s[ОШИБКА]%s %s\n", ansiRed+ansiBold, ansiReset, res.Error)
-	}
-
-	fmt.Fprint(a.out, "\n  Сохранить настройки? [Д/н]: ")
-	confirm, _ := a.readLine()
-	confirm = strings.ToLower(strings.TrimSpace(confirm))
-	if confirm != "" && confirm != "y" && confirm != "yes" && confirm != "д" && confirm != "да" {
-		return false
-	}
-
-	a.mu.Lock()
-	newCfg := a.cfg
-	newCfg.Mode = mode
-	newCfg.Upstream = raw
-	a.mu.Unlock()
-
-	if err := config.SaveConfig(a.cfgPath, newCfg); err != nil {
-		a.setNotice(true, err.Error())
-		return false
-	}
-	_ = a.reloadConfigs()
-
-	if !forImmediateStart {
-		if wasRunning {
-			a.actionDisable()
-			a.actionEnable()
-		} else {
-			a.setNotice(false, "Узел сохранён. Нажмите [1] для запуска.")
+	if st.Running && st.Mode == "auto" && len(st.PoolNodes) > 0 {
+		fmt.Fprintln(a.out, ansiBold+"  Доступные узлы AutoPool (адреса скрыты для приватности):"+ansiReset)
+		for _, n := range st.PoolNodes {
+			mark := "  "
+			if n.Active {
+				mark = ansiGreen + "● " + ansiReset
+			}
+			fmt.Fprintf(a.out, "    %s[%d] %-14s · %4d мс · стабильность %d%%\n", mark, n.Index+1, n.Label, n.RTTMs, n.Stability)
 		}
-	}
-	return true
-}
-
-func (a *App) actionSettings() {
-	for {
-		a.clearScreen()
-		a.mu.Lock()
-		cfg := a.cfg
-		wasRunning := a.server != nil && a.server.Running()
-		a.mu.Unlock()
-
-		sep := ansiCyan + strings.Repeat("=", 76) + ansiReset
-		fmt.Fprintln(a.out, sep)
-		fmt.Fprintln(a.out, ansiBold+"  Настройки"+ansiReset)
-		fmt.Fprintln(a.out, sep)
 		fmt.Fprintln(a.out)
+		fmt.Fprintln(a.out, "  "+ansiBold+"[1]"+ansiReset+" Выбрать узел из списка по номеру / переключить на следующий")
+		fmt.Fprintln(a.out, "  "+ansiBold+"[2]"+ansiReset+" Обновить список узлов AutoPool заново (скан Tier-1)")
+		fmt.Fprintln(a.out, "  "+ansiBold+"[3]"+ansiReset+" Указать свой внешний прокси (SOCKS5 / HTTP / HTTPS)")
+		fmt.Fprintln(a.out, "  "+ansiBold+"[0]"+ansiReset+" Назад")
+		fmt.Fprint(a.out, "\nВаш выбор [0-3]: ")
 
-		strictTxt := ansiGreen + "ДА (403 для посторонних доменов)" + ansiReset
-		if cfg.NonWhitelistMode == "direct" {
-			strictTxt = ansiYellow + "НЕТ (DIRECT)" + ansiReset
-		}
-		failOpenTxt := ansiGreen + "ДА (fail-open DIRECT)" + ansiReset
-		if !cfg.PACFailOpen {
-			failOpenTxt = ansiYellow + "НЕТ (строгий PROXY)" + ansiReset
-		}
-
-		fmt.Fprintf(a.out, "  %s[1]%s Строгий белый список (403): %s\n", ansiCyan+ansiBold, ansiReset, strictTxt)
-		fmt.Fprintf(a.out, "  %s[2]%s Отказоустойчивый PAC:       %s\n", ansiCyan+ansiBold, ansiReset, failOpenTxt)
-		fmt.Fprintf(a.out, "  %s[3]%s Локальный порт:             %s%s%s\n", ansiCyan+ansiBold, ansiReset, ansiWhite, cfg.ListenAddr, ansiReset)
-		fmt.Fprintf(a.out, "  %s[0]%s Назад\n\n", ansiDim+ansiBold, ansiReset)
-
-		fmt.Fprint(a.out, ansiBold+"Выберите параметр [0-3]: "+ansiReset)
 		ch, err := a.readLine()
 		if err != nil {
 			return
 		}
-
-		changed := false
 		switch strings.TrimSpace(ch) {
-		case "0", "q", "Q", "":
-			return
 		case "1":
-			if cfg.NonWhitelistMode == "reject" {
-				cfg.NonWhitelistMode = "direct"
-			} else {
-				cfg.NonWhitelistMode = "reject"
+			fmt.Fprintf(a.out, "Введите номер узла [1-%d] или Enter для следующего: ", len(st.PoolNodes))
+			raw, _ := a.readLine()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if strings.TrimSpace(raw) == "" {
+				resp, err := a.client.RotateNode(ctx)
+				if err != nil || !resp.OK {
+					a.setNotice(true, "Не удалось сменить узел.")
+					return
+				}
+				a.setNotice(false, "%s", resp.Message)
+				return
 			}
-			changed = true
+			idx, err := strconv.Atoi(strings.TrimSpace(raw))
+			if err != nil || idx < 1 || idx > len(st.PoolNodes) {
+				a.setNotice(true, "Некорректный номер узла.")
+				return
+			}
+			resp, err := a.client.SelectNode(ctx, idx-1)
+			if err != nil || !resp.OK {
+				a.setNotice(true, "Ошибка выбора узла.")
+				return
+			}
+			a.setNotice(false, "%s", resp.Message)
 		case "2":
-			cfg.PACFailOpen = !cfg.PACFailOpen
-			changed = true
+			fmt.Fprintln(a.out, "\n  → Идёт параллельный поиск свежих Tier-1 узлов...")
+			ctx, cancel := context.WithTimeout(context.Background(), 28*time.Second)
+			defer cancel()
+			resp, err := a.client.RefreshPool(ctx)
+			if err != nil {
+				a.setNotice(true, "Ошибка обновления: %v", err)
+				return
+			}
+			if !resp.OK {
+				a.setNotice(true, "%s", resp.Error)
+				return
+			}
+			a.setNotice(false, "%s", resp.Message)
 		case "3":
-			fmt.Fprint(a.out, "\n  Введите новый порт (например, 1085 или 1086): ")
-			pStr, _ := a.readLine()
-			if pNum, err := strconv.Atoi(strings.TrimSpace(pStr)); err == nil && pNum >= 1 && pNum <= 65535 {
-				cfg.ListenAddr = net.JoinHostPort("127.0.0.1", strconv.Itoa(pNum))
-				changed = true
-			} else {
-				fmt.Fprintf(a.out, "  %sНекорректный порт.%s\n", ansiRed, ansiReset)
-				a.waitEnter()
-			}
+			a.configureCustomProxy(st, daemonAlive)
 		}
+		return
+	}
 
-		if changed {
-			if err := config.SaveConfig(a.cfgPath, cfg); err != nil {
-				fmt.Fprintf(a.out, "  %sОшибка сохранения: %v%s\n", ansiRed, err, ansiReset)
-				a.waitEnter()
-				continue
-			}
-			_ = a.reloadConfigs()
-			if wasRunning {
-				a.actionDisable()
-				a.actionEnable()
-			}
-		}
+	fmt.Fprintln(a.out, "  "+ansiBold+"[1] AutoPool"+ansiReset+" "+ansiGreen+"(бесплатный автоподбор Tier-1 узлов)"+ansiReset)
+	fmt.Fprintln(a.out, "  "+ansiBold+"[2] Свой прокси"+ansiReset+" (SOCKS5 / HTTP / HTTPS)")
+	if st.UpstreamMasked != "" {
+		fmt.Fprintf(a.out, "      Текущий сохранённый адрес: %s%s%s\n", ansiDim, st.UpstreamMasked, ansiReset)
+	}
+	fmt.Fprintln(a.out, "  "+ansiBold+"[0]"+ansiReset+" Назад")
+	fmt.Fprint(a.out, "\nВаш выбор [0-2]: ")
+
+	ch, err := a.readLine()
+	if err != nil {
+		return
+	}
+	switch strings.TrimSpace(ch) {
+	case "1":
+		a.applyMode(daemonAlive, "auto", "")
+	case "2":
+		a.configureCustomProxy(st, daemonAlive)
 	}
 }
 
-func (a *App) actionDiagnostics() {
-	a.clearScreen()
-	sep := ansiCyan + strings.Repeat("=", 76) + ansiReset
-	fmt.Fprintln(a.out, sep)
-	fmt.Fprintln(a.out, ansiBold+"  Диагностика сети Twitch"+ansiReset)
-	fmt.Fprintln(a.out, sep)
-	fmt.Fprintln(a.out, "\n  Выполняются сетевые замеры DNS / DoH / HTTP2 / QUIC / usher...")
-
-	_ = a.reloadConfigs()
-	a.mu.Lock()
-	cfg := a.cfg
-	running := a.server != nil && a.server.Running()
-	activeDialer := a.activeDialer
-	a.mu.Unlock()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-	rep := diagnostics.RunAll(ctx, cfg, running, activeDialer)
-	cancel()
-
-	a.clearScreen()
-	fmt.Fprintln(a.out, sep)
-	fmt.Fprintln(a.out, ansiBold+"  Диагностика сети Twitch (результаты замеров)"+ansiReset)
-	fmt.Fprintln(a.out, sep)
-
-	portTxt := ansiGreen + "свободен" + ansiReset
-	if rep.OwnProxyRunning {
-		portTxt = ansiGreen + "активен (tw-hls-proxy)" + ansiReset
-	} else if rep.PortConflict {
-		portTxt = ansiRed + "ЗАНЯТ" + ansiReset
-	}
-	fmt.Fprintf(a.out, "  Порт %-15s: %s\n", rep.ListenAddr, portTxt)
-	fmt.Fprintf(a.out, "  Режим / канал       : %s (%s)\n", rep.Mode, rep.BackendLabel)
-
-	fmt.Fprintln(a.out, ansiDim+strings.Repeat("-", 76)+ansiReset)
-	fmt.Fprintf(a.out, "  %s%-21s | %-21s | %-21s | %s%s\n", ansiBold, "DNS vs DoH", "Системный IP (RTT)", "DoH IP (RTT)", "Совп.", ansiReset)
-	for _, d := range rep.DNSResults {
-		sysCell := formatCompactIPCell(d.SystemIPs, d.SystemErr, d.SystemTCPRTT)
-		dohIPs := d.CloudflareIPs
-		dohErr := d.CloudflareErr
-		if len(dohIPs) == 0 {
-			dohIPs = d.GoogleIPs
-			dohErr = d.GoogleErr
-		}
-		dohCell := formatCompactIPCell(dohIPs, dohErr, d.DoHTCPRTT)
-		stCell := ansiGreen + "OK" + ansiReset
-		if d.SystemErr != "" {
-			stCell = ansiRed + "ОШИБКА" + ansiReset
-		} else if d.IPMismatch {
-			stCell = ansiDim + "разные" + ansiReset
-		}
-		fmt.Fprintf(a.out, "  %-21s | %-21s | %-21s | %s\n", d.Domain, sysCell, dohCell, stCell)
-	}
-
-	fmt.Fprintln(a.out, ansiDim+strings.Repeat("-", 76)+ansiReset)
-	fmt.Fprintf(a.out, "  %s%-21s | %-21s | %s%s\n", ansiBold, "Транспорт", "TCP/443 (HTTP/2)", "UDP/443 (QUIC / HTTP/3)", ansiReset)
-	for _, tr := range rep.Transports {
-		tcpTxt := ansiRed + "ОШИБКА" + ansiReset
-		tcpPlain := "ОШИБКА"
-		if tr.TCP443OK {
-			tcpPlain = fmt.Sprintf("OK (%s, %s)", tr.ALPN, fmtMs(tr.TCP443RTT))
-			tcpTxt = ansiGreen + "OK" + ansiReset + fmt.Sprintf(" (%s, %s)", tr.ALPN, fmtMs(tr.TCP443RTT))
-		}
-		pad := 21 - len([]rune(tcpPlain))
-		if pad < 1 {
-			pad = 1
-		}
-		var udpTxt string
-		if !tr.SupportsQUIC {
-			udpTxt = ansiDim + "— (только TCP)" + ansiReset
-		} else if tr.UDP443OK {
-			udpTxt = ansiGreen + "OK" + ansiReset + fmt.Sprintf(" (%s)", fmtMs(tr.UDP443RTT))
-		} else {
-			udpTxt = ansiYellow + "НЕТ ОТВЕТА" + ansiReset
-		}
-		fmt.Fprintf(a.out, "  %-21s | %s%s| %s\n", tr.Domain, tcpTxt, strings.Repeat(" ", pad), udpTxt)
-	}
-
-	fmt.Fprintln(a.out, ansiDim+strings.Repeat("-", 76)+ansiReset)
-	dirTxt := ansiRed + "НЕДОСТУПЕН" + ansiReset
-	if rep.Manifest.DirectOK {
-		dirTxt = fmt.Sprintf("%sOK%s (HTTP %d, %s)", ansiGreen, ansiReset, rep.Manifest.DirectStatus, fmtMs(rep.Manifest.DirectRTT))
-	}
-	fmt.Fprintf(a.out, "  Манифест (usher):     DIRECT: %s", dirTxt)
-	if rep.Manifest.BackendTested {
-		if rep.Manifest.BackendOK {
-			fmt.Fprintf(a.out, "  |  Канал: %sOK%s (%s)", ansiGreen, ansiReset, fmtMs(rep.Manifest.BackendRTT))
-		} else {
-			fmt.Fprintf(a.out, "  |  Канал: %sОШИБКА%s", ansiRed, ansiReset)
-		}
-	}
+func (a *App) configureCustomProxy(st *daemon.StatusResponse, daemonAlive bool) {
 	fmt.Fprintln(a.out)
-
-	fmt.Fprintln(a.out, ansiDim+strings.Repeat("-", 76)+ansiReset)
-	if len(rep.Issues) == 0 {
-		fmt.Fprintf(a.out, "  %sИтог: сетевых ошибок не обнаружено.%s\n", ansiGreen, ansiReset)
-	} else {
-		fmt.Fprintln(a.out, ansiYellow+ansiBold+"  Обнаруженные проблемы:"+ansiReset)
-		for _, iss := range rep.Issues {
-			fmt.Fprintf(a.out, "  • %s\n", iss)
-		}
+	if st.UpstreamMasked != "" {
+		fmt.Fprintf(a.out, "  Текущий адрес: %s%s%s\n", ansiDim, st.UpstreamMasked, ansiReset)
+	}
+	fmt.Fprintln(a.out, "  Протокол: [1] SOCKS5   [2] HTTP   [3] HTTPS")
+	fmt.Fprint(a.out, "  Выберите [1-3]: ")
+	pChoice, err := a.readLine()
+	if err != nil {
+		return
+	}
+	var scheme string
+	switch strings.TrimSpace(pChoice) {
+	case "1":
+		scheme = "socks5"
+	case "2":
+		scheme = "http"
+	case "3":
+		scheme = "https"
+	default:
+		a.setNotice(true, "Выбор протокола отменён.")
+		return
 	}
 
-	a.waitEnter()
+	fmt.Fprint(a.out, "  Адрес и порт (host:port): ")
+	hostPort, err := a.readLine()
+	if err != nil || strings.TrimSpace(hostPort) == "" {
+		return
+	}
+	fmt.Fprint(a.out, "  Логин (Enter — без авторизации): ")
+	user, _ := a.readLine()
+	pass := ""
+	if strings.TrimSpace(user) != "" {
+		fmt.Fprint(a.out, "  Пароль: ")
+		pass, _ = a.readLine()
+	}
+
+	built, err := config.BuildUpstreamURL(scheme, hostPort, user, pass)
+	if err != nil {
+		a.setNotice(true, "Ошибка формата адреса: %v", err)
+		return
+	}
+
+	fmt.Fprintln(a.out, "  → Проверка доступности узла до usher.ttvnw.net:443...")
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	res := proxy.TestUpstream(ctx, built, "usher.ttvnw.net:443", 7*time.Second)
+	cancel()
+	if !res.TunnelOK {
+		a.setNotice(true, "Узел не ответил: %s", res.Error)
+		return
+	}
+	a.applyMode(daemonAlive, "custom", built)
 }
 
-func formatCompactIPCell(ips []string, errStr string, rtt time.Duration) string {
-	if errStr != "" || len(ips) == 0 {
-		return "ошибка"
-	}
-	ip := ips[0]
-	if rtt > 0 {
-		return fmt.Sprintf("%s (%dмс)", ip, rtt.Milliseconds())
-	}
-	return ip
-}
-
-func (a *App) actionStats() {
-	for {
-		a.clearScreen()
-		sep := ansiCyan + strings.Repeat("=", 76) + ansiReset
-		fmt.Fprintln(a.out, sep)
-		fmt.Fprintln(a.out, ansiBold+"  Статистика сессии tw-hls-proxy (Control Plane трафик)"+ansiReset)
-		fmt.Fprintln(a.out, sep)
-		fmt.Fprintln(a.out)
-
-		a.mu.Lock()
-		srv := a.server
-		a.mu.Unlock()
-
-		if srv == nil || !srv.Running() {
-			fmt.Fprintln(a.out, ansiYellow+"  Прокси выключен. Нажмите [1] в главном меню для запуска."+ansiReset)
-			a.waitEnter()
-			return
-		}
-
-		st := srv.Stats()
-		uptime := time.Since(st.StartedAt).Round(time.Second)
-
-		fmt.Fprintf(a.out, "  Активный канал:               %s%s%s\n", ansiCyan, srv.BackendDescription(), ansiReset)
-		fmt.Fprintf(a.out, "  Время работы сессии:          %s%s%s\n", ansiWhite, uptime, ansiReset)
-		fmt.Fprintf(a.out, "  Загрузок proxy.pac браузером: %s%d%s\n", ansiCyan, st.PACFetches, ansiReset)
-		fmt.Fprintf(a.out, "  Активных туннелей сейчас:     %s%d%s\n", ansiWhite, st.ActiveConns, ansiReset)
-		fmt.Fprintln(a.out, ansiDim+"  "+strings.Repeat("-", 72)+ansiReset)
-		fmt.Fprintf(a.out, "  Запросов Control Plane:       %s%d%s\n", ansiGreen+ansiBold, st.RoutedRequests, ansiReset)
-		fmt.Fprintf(a.out, "  Отклонённых вне списка (403): %d\n", st.BlockedRequests)
-		if st.DirectRequests > 0 {
-			fmt.Fprintf(a.out, "  Пропущенных напрямую:         %d\n", st.DirectRequests)
-		}
-		fmt.Fprintf(a.out, "  Ошибок подключения:           %d\n", st.FailedRequests)
-		fmt.Fprintln(a.out, ansiDim+"  "+strings.Repeat("-", 72)+ansiReset)
-		fmt.Fprintf(a.out, "  Отправлено (TX):              %s\n", formatBytesKB(st.BytesSent))
-		fmt.Fprintf(a.out, "  Получено (RX):                %s\n", formatBytesKB(st.BytesReceived))
-		fmt.Fprintf(a.out, "  %sВСЕГО через прокси:           %s%s\n", ansiGreen+ansiBold, formatBytesKB(st.TotalBytes()), ansiReset)
-
-		if len(st.DomainHits) > 0 {
-			fmt.Fprintln(a.out)
-			fmt.Fprintln(a.out, ansiBold+"  Обработанные домены:"+ansiReset)
-			limit := len(st.DomainHits)
-			if limit > 10 {
-				limit = 10
-			}
-			for i := 0; i < limit; i++ {
-				fmt.Fprintf(a.out, "    • %-36s %d запрос(ов)\n", st.DomainHits[i].Domain, st.DomainHits[i].Hits)
-			}
-		}
-
-		if st.LastError != "" {
-			fmt.Fprintf(a.out, "\n  %sПоследняя ошибка: %s%s\n", ansiRed, st.LastError, ansiReset)
-		}
-
-		fmt.Fprint(a.out, "\n  [Enter / R] Обновить  |  [0] Назад: ")
-		cmd, err := a.readLine()
+func (a *App) applyMode(daemonAlive bool, mode, upstream string) {
+	if daemonAlive {
+		ctx, cancel := context.WithTimeout(context.Background(), 28*time.Second)
+		defer cancel()
+		resp, err := a.client.SetMode(ctx, mode, upstream)
 		if err != nil {
+			a.setNotice(true, "Ошибка смены режима: %v", err)
 			return
 		}
-		cmd = strings.ToLower(strings.TrimSpace(cmd))
-		if cmd == "0" || cmd == "q" || cmd == "b" {
+		if !resp.OK {
+			a.setNotice(true, "%s", resp.Error)
 			return
 		}
-	}
-}
-
-func (a *App) actionOpenConfigDir() {
-	if err := sysproxy.OpenFolder(a.baseDir); err != nil {
-		a.setNotice(true, fmt.Sprintf("Не удалось открыть проводник (%v). Путь: %s", err, a.baseDir))
+		a.setNotice(false, "Режим подключения обновлён.")
 		return
 	}
-	a.setNotice(false, fmt.Sprintf("Открыта папка конфигов: %s", a.baseDir))
-}
-
-func (a *App) actionEmergencyReset() {
-	a.mu.Lock()
-	srv := a.server
-	a.server = nil
-	a.activeDialer = nil
-	a.pacApplied = false
-	a.mu.Unlock()
-
-	if srv != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = srv.Stop(ctx)
-		cancel()
-	}
-
-	if err := a.sysMgr.EmergencyReset(); err != nil {
-		a.setNotice(true, fmt.Sprintf("Ошибка аварийного сброса: %v", err))
-		return
-	}
-	a.setNotice(false, "Сброс выполнен: AutoConfigURL удалён, ProxyEnable=0 (DIRECT).")
-}
-
-func (a *App) reloadConfigs() error {
 	cfg, err := config.LoadConfig(a.cfgPath)
 	if err != nil {
-		return err
+		a.setNotice(true, "Ошибка чтения конфига: %v", err)
+		return
 	}
-	matcher, err := config.LoadDomains(a.baseDir)
-	if err != nil {
-		return err
+	cfg.Mode = mode
+	if mode == "custom" {
+		cfg.Upstream = upstream
 	}
-	a.mu.Lock()
-	a.cfg = cfg
-	a.matcher = matcher
-	a.mu.Unlock()
-	return nil
+	if err := config.SaveConfig(a.cfgPath, cfg); err != nil {
+		a.setNotice(true, "Ошибка сохранения конфига: %v", err)
+		return
+	}
+	a.setNotice(false, "Режим сохранён (%s).", mode)
 }
 
-func (a *App) setNotice(isErr bool, msg string) {
-	a.mu.Lock()
-	a.lastNoticeErr = isErr
-	a.lastNotice = msg
-	a.mu.Unlock()
+func (a *App) actionDiagnostics(st *daemon.StatusResponse, daemonAlive bool) {
+	a.clearScreen()
+	fmt.Fprintln(a.out, ansiCyan+ansiBold+"=== Диагностика Twitch и сети ==="+ansiReset)
+	fmt.Fprintln(a.out, "  → Выполнение живой проверки качества манифеста и сетевых узлов...")
+
+	cfg, err := config.LoadConfig(a.cfgPath)
+	if err != nil {
+		cfg = config.DefaultConfig()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+
+	localProxy := ""
+	if st.Running {
+		localProxy = st.ListenAddr
+	}
+	qRes := diagnostics.ProbeTwitchQuality(ctx, localProxy, st.Profile, 8*time.Second)
+	rep := diagnostics.RunAll(ctx, cfg, st.Running, nil)
+
+	a.clearScreen()
+	fmt.Fprintln(a.out, ansiCyan+ansiBold+"=== Результаты диагностики Twitch ==="+ansiReset)
+	fmt.Fprintf(a.out, "  Порт %s: ", rep.ListenAddr)
+	if rep.OwnProxyRunning {
+		fmt.Fprintln(a.out, ansiGreen+"занят tw-hls-proxy (активен)"+ansiReset)
+	} else if rep.PortConflict {
+		fmt.Fprintf(a.out, "%sЗАНЯТ другим процессом%s\n", ansiRed, ansiReset)
+	} else {
+		fmt.Fprintln(a.out, ansiGreen+"свободен"+ansiReset)
+	}
+
+	fmt.Fprintln(a.out)
+	fmt.Fprintln(a.out, ansiBold+"  1. Живой тест качества HLS-манифеста (канал: "+qRes.Channel+"):"+ansiReset)
+	if qRes.DirectErr != "" {
+		fmt.Fprintf(a.out, "     • Напрямую (провайдер):  %sОШИБКА (%s)%s\n", ansiRed, qRes.DirectErr, ansiReset)
+	} else {
+		geoTag := "2K/4K разрешён"
+		if qRes.DirectGeoBlock {
+			geoTag = "2K/4K: AUTHZ_GEO"
+		}
+		fmt.Fprintf(a.out, "     • Напрямую (провайдер):  %s (%d мс, %s)\n", qRes.DirectTop, qRes.DirectRTT.Milliseconds(), geoTag)
+	}
+	if qRes.ProxyTested {
+		if qRes.ProxyErr != "" {
+			fmt.Fprintf(a.out, "     • Через tw-hls-proxy:    %sОШИБКА (%s)%s\n", ansiRed, qRes.ProxyErr, ansiReset)
+		} else {
+			geoTag := ansiGreen + "AUTHZ_GEO снят" + ansiReset
+			if qRes.ProxyGeoBlock {
+				geoTag = ansiDim + "режим 1080p Turbo (GQL напрямую)" + ansiReset
+			}
+			badge := ansiGreen + qRes.ProxyTop + ansiReset
+			if qRes.Unlocked1080 {
+				badge = ansiGreen + ansiBold + qRes.ProxyTop + " [1080p РАЗБЛОКИРОВАН]" + ansiReset
+			}
+			fmt.Fprintf(a.out, "     • Через tw-hls-proxy:    %s (%d мс, %s)\n", badge, qRes.ProxyRTT.Milliseconds(), geoTag)
+		}
+	} else {
+		fmt.Fprintln(a.out, ansiDim+"     • Через tw-hls-proxy:    прокси выключен (включите [1] для сравнения)"+ansiReset)
+	}
+
+	fmt.Fprintln(a.out)
+	fmt.Fprintln(a.out, ansiBold+"  2. Транспорт (TCP/443 HTTP/2 vs UDP/443 QUIC):"+ansiReset)
+	for _, tr := range rep.Transports {
+		tcpStr := ansiRed + "СБОЙ" + ansiReset
+		if tr.TCP443OK {
+			tcpStr = fmt.Sprintf("%sOK%s (%s, %d мс)", ansiGreen, ansiReset, tr.ALPN, tr.TCP443RTT.Milliseconds())
+		}
+		udpStr := ansiDim + "не используется" + ansiReset
+		if tr.SupportsQUIC {
+			if tr.UDP443OK {
+				udpStr = fmt.Sprintf("%sOK%s (%d мс)", ansiGreen, ansiReset, tr.UDP443RTT.Milliseconds())
+			} else {
+				udpStr = ansiYellow + "нет ответа" + ansiReset
+			}
+		}
+		fmt.Fprintf(a.out, "     • %-22s TCP/443: %-26s  QUIC: %s\n", tr.Domain, tcpStr, udpStr)
+	}
+
+	fmt.Fprintln(a.out)
+	fmt.Fprintln(a.out, ansiBold+"  3. DNS (Системный vs DoH):"+ansiReset)
+	for _, d := range rep.DNSResults {
+		sysState := ansiGreen + "OK" + ansiReset
+		if d.SystemErr != "" {
+			sysState = ansiRed + "СБОЙ" + ansiReset
+		}
+		diff := ansiGreen + "совпадает" + ansiReset
+		if d.IPMismatch {
+			diff = ansiYellow + "разные CDN-узлы" + ansiReset
+		}
+		fmt.Fprintf(a.out, "     • %-22s DNS: %-12s (%d мс)   DoH: %d мс   [%s]\n",
+			d.Domain, sysState, d.SystemTCPRTT.Milliseconds(), d.DoHTCPRTT.Milliseconds(), diff)
+	}
+
+	if len(rep.Issues) > 0 {
+		fmt.Fprintln(a.out)
+		fmt.Fprintln(a.out, ansiYellow+ansiBold+"  Обнаруженные сетевые проблемы:"+ansiReset)
+		for _, iss := range rep.Issues {
+			fmt.Fprintf(a.out, "     • %s\n", iss)
+		}
+	}
+
+	fmt.Fprint(a.out, "\nНажмите Enter для возврата в меню...")
+	_, _ = a.readLine()
+}
+
+func (a *App) actionStatsAndLogs(st *daemon.StatusResponse, daemonAlive bool) {
+	a.clearScreen()
+	fmt.Fprintln(a.out, ansiCyan+ansiBold+"=== Статистика сессии и логи ==="+ansiReset)
+
+	s := st.Stats
+	totalKB := float64(s.TotalBytes()) / 1024.0
+	txKB := float64(s.BytesSent) / 1024.0
+	rxKB := float64(s.BytesReceived) / 1024.0
+
+	fmt.Fprintf(a.out, "  Запросов Control Plane:  %s%d%s (ошибок: %d, заблокировано вне белого списка: %d)\n",
+		ansiWhite, s.RoutedRequests, ansiReset, s.FailedRequests, s.BlockedRequests)
+	fmt.Fprintf(a.out, "  Трафик через прокси:     %s%.2f КБ%s (TX: %.2f КБ · RX: %.2f КБ · PAC: %d)\n",
+		ansiGreen, totalKB, ansiReset, txKB, rxKB, s.PACFetches)
+	fmt.Fprintf(a.out, "  Активные домены профиля: %s%s%s\n", ansiCyan, strings.Join(st.Patterns, ", "), ansiReset)
+
+	if len(s.DomainHits) > 0 {
+		fmt.Fprintln(a.out, "\n  "+ansiBold+"Счётчик обращений по доменам:"+ansiReset)
+		for _, dh := range s.DomainHits {
+			fmt.Fprintf(a.out, "     • %-28s %d\n", dh.Domain, dh.Hits)
+		}
+	}
+
+	fmt.Fprintln(a.out, "\n  "+ansiBold+"Последние события лога (адреса прокси скрыты):"+ansiReset)
+	if len(st.RecentLogs) == 0 {
+		fmt.Fprintln(a.out, ansiDim+"     (пока пусто)"+ansiReset)
+	} else {
+		start := 0
+		if len(st.RecentLogs) > 10 {
+			start = len(st.RecentLogs) - 10
+		}
+		for _, line := range st.RecentLogs[start:] {
+			fmt.Fprintf(a.out, "     %s%s%s\n", ansiDim, line, ansiReset)
+		}
+	}
+
+	fmt.Fprintln(a.out)
+	fmt.Fprintln(a.out, "  "+ansiBold+"[1]"+ansiReset+" Открыть полный файл лога в Блокноте ("+config.LogFileName+")")
+	fmt.Fprintln(a.out, "  "+ansiBold+"[0]"+ansiReset+" Назад")
+	fmt.Fprint(a.out, "\nВыбор [0-1]: ")
+	ch, _ := a.readLine()
+	if strings.TrimSpace(ch) == "1" {
+		if st.LogPath != "" {
+			if _, err := os.Stat(st.LogPath); os.IsNotExist(err) {
+				_ = os.WriteFile(st.LogPath, []byte(""), 0o600)
+			}
+			_ = daemon.OpenLogFile(st.LogPath)
+			a.setNotice(false, "Открыт файл логов %s.", config.LogFileName)
+		}
+	}
+}
+
+func (a *App) actionSettings(st *daemon.StatusResponse, daemonAlive bool) {
+	a.clearScreen()
+	cfg, err := config.LoadConfig(a.cfgPath)
+	if err != nil {
+		cfg = config.DefaultConfig()
+	}
+	fmt.Fprintln(a.out, ansiCyan+ansiBold+"=== Настройки и папка pool_configs ==="+ansiReset)
+	fmt.Fprintf(a.out, "  Папка конфигов:       %s%s%s\n", ansiWhite, a.configDir, ansiReset)
+	fmt.Fprintf(a.out, "  Локальный адрес:      %s%s%s\n", ansiWhite, cfg.ListenAddr, ansiReset)
+	fmt.Fprintf(a.out, "  Вне белого списка:    %s%s%s (reject = строгий 403)\n", ansiWhite, cfg.NonWhitelistMode, ansiReset)
+	fmt.Fprintf(a.out, "  PAC Fail-Open:        %v\n\n", cfg.PACFailOpen)
+
+	fmt.Fprintln(a.out, "  "+ansiBold+"[1]"+ansiReset+" Открыть папку pool_configs в Проводнике")
+	fmt.Fprintln(a.out, "  "+ansiBold+"[2]"+ansiReset+" Сменить локальный порт (по умолчанию 1085)")
+	fmt.Fprintln(a.out, "  "+ansiBold+"[3]"+ansiReset+" Переключить строгий белый список (reject ↔ direct)")
+	fmt.Fprintln(a.out, "  "+ansiBold+"[0]"+ansiReset+" Назад")
+	fmt.Fprint(a.out, "\nВыбор [0-3]: ")
+
+	ch, _ := a.readLine()
+	switch strings.TrimSpace(ch) {
+	case "1":
+		_ = daemon.OpenFolder(a.configDir)
+		a.setNotice(false, "Открыта папка pool_configs.")
+	case "2":
+		fmt.Fprint(a.out, "  Новый локальный порт (1024-65535): ")
+		raw, _ := a.readLine()
+		p, err := strconv.Atoi(strings.TrimSpace(raw))
+		if err != nil || p < 1024 || p > 65535 {
+			a.setNotice(true, "Некорректный порт.")
+			return
+		}
+		addr := fmt.Sprintf("127.0.0.1:%d", p)
+		a.applySettings(daemonAlive, daemon.SetSettingsRequest{ListenAddr: addr})
+	case "3":
+		nextMode := "direct"
+		if cfg.NonWhitelistMode == "direct" {
+			nextMode = "reject"
+		}
+		a.applySettings(daemonAlive, daemon.SetSettingsRequest{NonWhitelistMode: nextMode})
+	}
+}
+
+func (a *App) applySettings(daemonAlive bool, req daemon.SetSettingsRequest) {
+	if daemonAlive {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		resp, err := a.client.SetSettings(ctx, req)
+		if err != nil || !resp.OK {
+			a.setNotice(true, "Ошибка сохранения настроек.")
+			return
+		}
+		a.setNotice(false, "Настройки обновлены.")
+		return
+	}
+	cfg, err := config.LoadConfig(a.cfgPath)
+	if err != nil {
+		a.setNotice(true, "Ошибка чтения конфига.")
+		return
+	}
+	if req.ListenAddr != "" {
+		cfg.ListenAddr = req.ListenAddr
+	}
+	if req.NonWhitelistMode != "" {
+		cfg.NonWhitelistMode = req.NonWhitelistMode
+	}
+	if err := config.SaveConfig(a.cfgPath, cfg); err != nil {
+		a.setNotice(true, "Ошибка сохранения конфига: %v", err)
+		return
+	}
+	a.setNotice(false, "Настройки сохранены.")
+}
+
+func (a *App) actionEmergencyReset(daemonAlive bool) {
+	if daemonAlive {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		resp, err := a.client.EmergencyReset(ctx)
+		if err == nil && resp.OK {
+			a.setNotice(false, "%s", resp.Message)
+			return
+		}
+	}
+	mgr := sysproxy.NewManager(filepath.Join(a.configDir, config.StateFileName))
+	if err := mgr.EmergencyReset(); err != nil {
+		a.setNotice(true, "Ошибка сброса прокси Windows: %v", err)
+		return
+	}
+	a.setNotice(false, "Системные настройки прокси Windows сброшены в DIRECT.")
+}
+
+func (a *App) actionMinimizeToTray(daemonAlive bool) {
+	if !daemonAlive {
+		_ = a.client.EnsureRunning(a.exePath)
+	}
+	fmt.Fprintln(a.out, ansiGreen+"Окно консоли закрывается — tw-hls-proxy продолжает работать в трее у часов."+ansiReset)
+}
+
+func (a *App) actionFullExit(daemonAlive bool) {
+	if daemonAlive {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = a.client.Shutdown(ctx)
+		time.Sleep(250 * time.Millisecond)
+	}
+	fmt.Fprintln(a.out, ansiGreen+"tw-hls-proxy полностью остановлен. Настройки Windows восстановлены."+ansiReset)
 }
 
 func (a *App) readLine() (string, error) {
@@ -926,25 +774,4 @@ func (a *App) readLine() (string, error) {
 	}
 	line = strings.TrimPrefix(line, "\ufeff")
 	return strings.TrimRight(line, "\r\n"), nil
-}
-
-func (a *App) waitEnter() {
-	fmt.Fprint(a.out, "\n  Нажмите Enter для возврата в меню...")
-	_, _ = a.readLine()
-}
-
-func (a *App) clearScreen() {
-	sysproxy.ClearConsole()
-}
-
-func formatBytesKB(b int64) string {
-	kb := float64(b) / 1024.0
-	if kb >= 1024.0 {
-		return fmt.Sprintf("%.2f КБ (%.2f МБ)", kb, kb/1024.0)
-	}
-	return fmt.Sprintf("%.2f КБ (%d байт)", kb, b)
-}
-
-func fmtMs(d time.Duration) string {
-	return fmt.Sprintf("%d мс", d.Milliseconds())
 }

@@ -1,4 +1,5 @@
-# Runtime state and local user configs (templates live in configs/)
+# Runtime configs, caches, and private state (templates live in configs/)
+/pool_configs/
 /config.toml
 /domains.txt
 /domains-user.txt
@@ -6,6 +7,8 @@ state.json
 state.json.tmp
 pool_cache.json
 pool_cache.json.tmp
+daemon.json
+daemon.json.tmp
 *.log
 
 # Compiled binaries and editor backups

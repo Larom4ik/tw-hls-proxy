@@ -106,7 +106,7 @@ func RunAll(ctx context.Context, cfg config.Config, ownProxyRunning bool, active
 	} else if cfg.Mode == "auto" {
 		rep.BackendLabel = "AutoPool (подберёт узел при включении)"
 	} else if strings.TrimSpace(cfg.Upstream) != "" {
-		rep.BackendLabel = config.MaskUpstreamURL(cfg.Upstream)
+		rep.BackendLabel = "Свой прокси [скрыто]"
 	} else {
 		rep.BackendLabel = "не задан"
 	}

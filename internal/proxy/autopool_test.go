@@ -136,3 +136,72 @@ func TestBufferedConnDelegatesCloseWrite(t *testing.T) {
 		t.Fatal("expected closeWrite to delegate to underlying CloseWrite() on bufferedConn")
 	}
 }
+
+func TestPrivacySafeDescriptionsAndLabels(t *testing.T) {
+	ud, err := NewUpstreamDialer("socks5://user:secret@203.0.113.42:1080", 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	desc := ud.Describe()
+	if strings.Contains(desc, "203.0.113.42") || strings.Contains(desc, "1080") || strings.Contains(desc, "secret") {
+		t.Fatalf("UpstreamDialer.Describe() leaked private details: %q", desc)
+	}
+
+	dir := t.TempDir()
+	cachePath := filepath.Join(dir, "pool_cache.json")
+	raw := `{"updated_at":"` + time.Now().Format(time.RFC3339) + `","nodes":[{"url":"http://198.51.100.7:8080","country":"NL","label":"[NL/HTTP] 198.51.100.7:8080","rtt_ns":150000000}]}`
+	if err := os.WriteFile(cachePath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	p := NewAutoPoolDialer(2 * time.Second)
+	defer p.Stop()
+	p.SetCachePath(cachePath)
+	loaded := p.loadCache()
+	if len(loaded) != 1 {
+		t.Fatalf("expected 1 cached node, got %d", len(loaded))
+	}
+	if strings.Contains(loaded[0].Label, "198.51.100.7") || strings.Contains(loaded[0].Label, "8080") {
+		t.Fatalf("cached legacy label was not sanitized: %q", loaded[0].Label)
+	}
+	if loaded[0].Label != "NL · HTTP" {
+		t.Fatalf("unexpected sanitized label: %q", loaded[0].Label)
+	}
+}
+
+func TestDynamicScoreAndHysteresisPromotion(t *testing.T) {
+	euFast := PoolNode{Country: "NL", RTT: 140 * time.Millisecond, SuccessCount: 10}
+	usSame := PoolNode{Country: "US", RTT: 140 * time.Millisecond, SuccessCount: 10}
+	tier3Same := PoolNode{Country: "IN", RTT: 140 * time.Millisecond, SuccessCount: 10}
+	flakyEU := PoolNode{Country: "NL", RTT: 140 * time.Millisecond, SuccessCount: 2, TotalFails: 4, FailCount: 1}
+
+	if DynamicScore(euFast) >= DynamicScore(usSame) {
+		t.Fatalf("expected Tier 1 EU to beat Tier 2 US at equal RTT")
+	}
+	if DynamicScore(usSame) >= DynamicScore(tier3Same) {
+		t.Fatalf("expected Tier 2 US to beat Tier 3 IN at equal RTT")
+	}
+	if DynamicScore(euFast) >= DynamicScore(flakyEU) {
+		t.Fatalf("expected reliable node to beat flaky node")
+	}
+
+	p := NewAutoPoolDialer(2 * time.Second)
+	defer p.Stop()
+	p.nodes = []PoolNode{
+		{URL: "http://slow.example:8080", Country: "US", Label: "US · HTTP", RTT: 550 * time.Millisecond, SuccessCount: 5},
+		{URL: "http://similar.example:8080", Country: "US", Label: "US · HTTP", RTT: 500 * time.Millisecond, SuccessCount: 5},
+		{URL: "http://fast.example:8080", Country: "DE", Label: "DE · HTTP", RTT: 160 * time.Millisecond, SuccessCount: 5},
+	}
+
+	// Slightly faster backup should NOT trigger flapping.
+	p.maybePromoteFasterBackup("http://similar.example:8080")
+	if p.nodes[0].URL != "http://slow.example:8080" {
+		t.Fatalf("hysteresis should prevent switching for small RTT gain, got %s", p.nodes[0].URL)
+	}
+
+	// Clearly faster EU backup SHOULD be promoted automatically.
+	p.maybePromoteFasterBackup("http://fast.example:8080")
+	if p.nodes[0].URL != "http://fast.example:8080" {
+		t.Fatalf("expected clearly faster EU node to be promoted, got %s", p.nodes[0].URL)
+	}
+}
